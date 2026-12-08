@@ -10,12 +10,14 @@
 //! the clock to presentation if a title paces by them.
 //!
 //! `LARP_FRAME_RATE` (`larp_core::pacing`, the one parser the settings and
-//! the display modes read too) puts our interval in place of the title's,
-//! but only above the title's own range: `0`/`uncap`/`unlimited` is a zero
-//! interval, so every wait ends at once and the run is limited by the
-//! frame's work, not by a 60 Hz tick, and a rate above 60 is that rate.
-//! A rate of 1..=60 and an unset variable leave the title's own interval in
-//! place, exactly as before.
+//! the display modes read too) meets the title's interval in two ways:
+//! `0`/`uncap`/`unlimited` and a rate above 60 put ours in place of the
+//! title's (a zero interval for no cap, so every wait ends at once and the
+//! run is limited by the frame's work), while a rate of 1..=60 is a floor
+//! under the title's interval: larp's clock never runs faster than the rate
+//! or than the interval the title asks for, so 40 is an even 25 ms and a
+//! longer request from the title (30 Hz under a 60 setting) still wins.
+//! Unset, the title's own interval paces as before.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -47,46 +49,78 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LARP_FRAME_RATE`: the interval asked for in place of the title's (zero:
-/// no wait at all). Read once; `larp_core::pacing` is the parser the title's
-/// setting and the display modes use, so all three take the same number.
-fn asked() -> Option<Duration> {
-    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| larp_core::pacing::asked_rate().and_then(interval_of))
+/// `LARP_FRAME_RATE`: what the variable does to the title's interval. Read
+/// once; `larp_core::pacing` is the parser the title's setting and the
+/// display modes use, so all three take the same number.
+fn asked() -> Option<Asked> {
+    static ASKED: std::sync::OnceLock<Option<Asked>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::pacing::asked_rate().map(interval_of))
 }
 
-/// The interval our clock ticks at for a rate, or `None` when the title's
-/// own interval keeps pacing: a rate the title itself can ask for (1..=60)
-/// changes nothing, and only "no cap" and rates above 60 skip it.
-fn interval_of(rate: larp_core::pacing::Rate) -> Option<Duration> {
-    use larp_core::pacing::Rate;
-    let interval = match rate {
-        Rate::Uncut => rate.interval(),
-        Rate::Fps(fps) if fps > 60 => rate.interval(),
-        Rate::Fps(_) => {
-            tracing::info!(
-                asked = ?rate,
-                "LARP_FRAME_RATE is a rate the title asks for itself: the title's frame interval stays"
-            );
-            return None;
+/// What `LARP_FRAME_RATE` does to the interval the title asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Ours in place of the title's: no cap, and a rate above 60.
+    Replace(Duration),
+    /// A floor under the title's: a rate of 1..=60, whose clock never runs
+    /// faster than the rate and never faster than the title's own request.
+    Floor(Duration),
+}
+
+impl Asked {
+    /// The interval our clock ticks at before the title sets one.
+    fn or_sixtieth(self) -> Duration {
+        match self {
+            Asked::Replace(interval) => interval,
+            Asked::Floor(floor) => SIXTIETH.max(floor),
         }
-    };
-    tracing::info!(
-        ?interval,
-        asked = ?rate,
-        "frame interval of ours in place of the title's (LARP_FRAME_RATE)"
-    );
-    Some(interval)
+    }
 }
 
-/// The interval a `SetFrameIntervalX` takes: the one asked for through
-/// `LARP_FRAME_RATE` when it is above 60 or has no cap, else the title's
-/// (`length` 0 is its 60 Hz default).
-fn interval_for(length: u32, asked: Option<Duration>) -> Duration {
-    asked.unwrap_or(match length {
+/// The interval the rate asks for and how it meets the title's, with the
+/// line that says so once: "no cap" and rates above 60 replace the title's
+/// interval, a rate of 1..=60 is a floor under it (40 -> an even 25 ms,
+/// while a longer request from the title still wins). The floor is in the
+/// title's own unit, whole microseconds, so 30 is exactly its 33,333 us
+/// and never 333 ns more.
+fn interval_of(rate: larp_core::pacing::Rate) -> Asked {
+    use larp_core::pacing::Rate;
+    let asked = match rate {
+        Rate::Uncut | Rate::Fps(61..) => Asked::Replace(rate.interval()),
+        Rate::Fps(_) => Asked::Floor(Duration::from_micros(u64::from(rate.interval_us()))),
+    };
+    let interval = match asked {
+        Asked::Replace(interval) | Asked::Floor(interval) => interval,
+    };
+    match asked {
+        Asked::Replace(_) => tracing::info!(
+            ?interval,
+            asked = ?rate,
+            "frame interval of ours in place of the title's (LARP_FRAME_RATE)"
+        ),
+        Asked::Floor(_) => tracing::info!(
+            ?interval,
+            asked = ?rate,
+            "frame interval of ours as a floor under the title's (LARP_FRAME_RATE)"
+        ),
+    }
+    asked
+}
+
+/// The interval a `SetFrameIntervalX` takes, in the title's microseconds
+/// (`length` 0 is its 60 Hz default): the one asked for through
+/// `LARP_FRAME_RATE` when it is above 60 or has no cap, else the longer of
+/// the title's request and the rate's floor.
+fn interval_for(length: u32, asked: Option<Asked>) -> Duration {
+    let title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
-    })
+    };
+    match asked {
+        Some(Asked::Replace(interval)) => interval,
+        Some(Asked::Floor(floor)) => title.max(floor),
+        None => title,
+    }
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -169,7 +203,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
+        interval: asked().map_or(SIXTIETH, Asked::or_sixtieth),
         first: 0,
     });
     next_tick_in(c, last(kind).load(Ordering::Relaxed))
@@ -275,56 +309,69 @@ mod tests {
         // Unset: the title's, with its 0 meaning a sixtieth.
         assert_eq!(interval_for(0, None), SIXTIETH);
         assert_eq!(interval_for(16_667, None), Duration::from_micros(16_667));
-        // A rate: ours in place of the title's, whatever it asked for.
+        // Above 60: ours in place of the title's, whatever it asked for.
         assert_eq!(
-            interval_for(0, interval_of(Rate::Fps(60))),
-            SIXTIETH,
-            "60 is the title's own rate: its interval stays"
-        );
-        assert_eq!(
-            interval_for(0, interval_of(Rate::Fps(120))),
+            interval_for(0, Some(interval_of(Rate::Fps(120)))),
             Duration::from_nanos(8_333_333)
         );
         assert_eq!(
-            interval_for(33_333, interval_of(Rate::Fps(120))),
+            interval_for(33_333, Some(interval_of(Rate::Fps(120)))),
             Duration::from_nanos(8_333_333)
         );
         // No cap: no wait, even when the title asks for 33,333 us.
-        assert_eq!(interval_for(0, interval_of(Rate::Uncut)), Duration::ZERO);
         assert_eq!(
-            interval_for(33_333, interval_of(Rate::Uncut)),
+            interval_for(0, Some(interval_of(Rate::Uncut))),
+            Duration::ZERO
+        );
+        assert_eq!(
+            interval_for(33_333, Some(interval_of(Rate::Uncut))),
             Duration::ZERO
         );
     }
 
     #[test]
-    fn a_rate_the_title_asks_for_itself_keeps_the_title_interval() {
-        // 30 and 40 are the title's own caps: larp's clock follows the
-        // interval the title asks for, as on `main`, so a setting made
-        // before LARP_FRAME_RATE keeps its meaning.
-        for fps in [1, 30, 40, 60] {
-            assert_eq!(interval_of(Rate::Fps(fps)), None, "{fps} was overridden");
-        }
-        // 30 keeps whatever interval the title asks for, in its own units.
+    fn a_rate_of_sixty_or_below_is_a_floor_under_the_title_interval() {
+        // 40: an even 25 ms, whatever the title's own default is.
         assert_eq!(
-            interval_for(0, interval_of(Rate::Fps(30))),
-            SIXTIETH,
-            "0 means the title's 60 Hz default"
+            interval_for(0, Some(interval_of(Rate::Fps(40)))),
+            Duration::from_millis(25),
+            "0 (the title's 60 Hz default) is faster than 40, so the floor wins"
         );
         assert_eq!(
-            interval_for(33_333, interval_of(Rate::Fps(30))),
+            interval_for(16_667, Some(interval_of(Rate::Fps(40)))),
+            Duration::from_millis(25)
+        );
+        // A longer request from the title still wins (jfm1894's point 3).
+        assert_eq!(
+            interval_for(33_333, Some(interval_of(Rate::Fps(60)))),
             Duration::from_micros(33_333)
         );
-        // 61 and up, and no cap, are ours.
+        assert_eq!(
+            interval_for(33_333, Some(interval_of(Rate::Fps(30)))),
+            Duration::from_micros(33_333),
+            "30 is the title's own rate: its 33,333 us stays exactly"
+        );
+        // 30 with a faster title request: the floor is 33.333 ms.
+        assert_eq!(
+            interval_for(16_667, Some(interval_of(Rate::Fps(30)))),
+            Duration::from_micros(33_333)
+        );
+        assert_eq!(
+            interval_for(0, Some(interval_of(Rate::Fps(30)))),
+            Duration::from_micros(33_333)
+        );
+        // 60 keeps the title's own 60 Hz default to the microsecond.
+        assert_eq!(interval_for(0, Some(interval_of(Rate::Fps(60)))), SIXTIETH);
+        // Above 60 and no cap are not floors.
         assert_eq!(
             interval_of(Rate::Fps(61)),
-            Some(Duration::from_nanos(16_393_442))
+            Asked::Replace(Duration::from_nanos(16_393_442))
         );
         assert_eq!(
             interval_of(Rate::Fps(240)),
-            Some(Duration::from_nanos(4_166_666))
+            Asked::Replace(Duration::from_nanos(4_166_666))
         );
-        assert_eq!(interval_of(Rate::Uncut), Some(Duration::ZERO));
+        assert_eq!(interval_of(Rate::Uncut), Asked::Replace(Duration::ZERO));
     }
 
     #[test]
