@@ -13888,6 +13888,12 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Whether the list asked about `key` since its reset
+    /// ([`HostList::first_use`]).
+    pub(crate) fn used(&self, key: usize) -> bool {
+        self.deferred().textures.contains(&key)
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
@@ -15690,6 +15696,7 @@ impl Meter {
                 at(&steps, 1.0),
             );
             crate::prof::line(times.len() as u64);
+            crate::heapahead::report(times.len() as f64);
         }
         times.clear();
         self.intervals = times;

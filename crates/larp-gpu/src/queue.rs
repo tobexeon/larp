@@ -444,6 +444,14 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
                         let _released = crate::heapfeed::Released::part();
+                        // The pass over the heap's buffer views made ahead
+                        // of the frame (`crate::heapahead`): its list goes
+                        // before any list that asked for the heap's strides.
+                        if let Some(ahead) = crate::heapahead::before(&lists) {
+                            let at = lists.len();
+                            lists.push(ahead);
+                            order.insert(0, at);
+                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
@@ -1264,6 +1272,9 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
+    // The pass over the heap's buffer views for the next frame begins
+    // (`crate::heapahead`).
+    crate::heapahead::kick();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

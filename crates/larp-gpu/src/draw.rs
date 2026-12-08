@@ -4067,13 +4067,14 @@ impl State {
         let found = self
             .heaps
             .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers());
-        let Some(heap) = found else {
+            .copied()
+            .filter(|&h| h != 0)
+            .find(|&h| !crate::descriptor::heap(h as This).samplers());
+        let Some(handle) = found else {
             crate::prof::prelude(lap.elapsed());
             return None;
         };
+        let heap = crate::descriptor::heap(handle as This);
         let Some(host) = heap.host() else {
             crate::prof::prelude(lap.elapsed());
             return None;
@@ -4100,6 +4101,11 @@ impl State {
             return Some(gpu);
         }
         crate::prof::prelude(lap.elapsed());
+        // The pass ahead of the frame (`crate::heapahead`): a thread of ours
+        // makes it for this frame, into a list of its own sent first.
+        if crate::heapahead::serves(handle as usize) {
+            return Some(gpu);
+        }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
@@ -4110,6 +4116,21 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        Self::heap_pass(heap, host, list, frame);
+        Some(gpu)
+    }
+
+    /// The pass itself: the slots of the heap's buffer views looked at
+    /// again, and what their memory's host copies need brought up to date
+    /// recorded into `list`. Once a frame, whether inside the first list
+    /// that asked ([`State::heap_buffers`]) or ahead of the frame on a
+    /// thread of ours ([`crate::heapahead`]).
+    pub(crate) fn heap_pass(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
+        frame: u64,
+    ) {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4342,7 +4363,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
