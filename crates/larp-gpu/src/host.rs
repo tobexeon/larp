@@ -15036,6 +15036,11 @@ static FS_SEQ: AtomicU64 = AtomicU64::new(1);
 /// within the same second.
 static EXCLUSIVE_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
+/// How many switch attempts failed. The window thread is still starting up
+/// at frame 1: its message pump may not be running yet, so one timeout is not
+/// a reason to give up on the mode for the whole run. Three are.
+static EXCLUSIVE_FAILS: AtomicU32 = AtomicU32::new(0);
+
 /// Asks the window thread to make the full-screen change and waits, at most
 /// 1.5 s plus a 2 s grace for a call the window thread has already taken.
 /// Returns `false` on any failure or timeout: the caller then falls back to
@@ -17784,11 +17789,12 @@ impl Host {
             let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
             if read.is_ok() {
                 let observed = actual.as_bool();
-                // DXGI drops its own full-screen state on Alt+Tab. Only ask
-                // to enter again while the window is foreground and alive,
-                // and never inside the second after a failure.
-                let ready = !want
-                    || (unsafe { GetForegroundWindow() } == p.hwnd && !unsafe { IsIconic(p.hwnd) }.as_bool());
+                // DXGI drops its own full-screen state on Alt+Tab. Do not ask
+                // for a window that is minimised, and never inside the second
+                // after a failure. Foreground is only a note: at startup the
+                // title's window can still become foreground a few frames in.
+                let foreground = unsafe { GetForegroundWindow() } == p.hwnd;
+                let ready = !want || !unsafe { IsIconic(p.hwnd) }.as_bool();
                 let cooling = EXCLUSIVE_RETRY
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -17799,30 +17805,42 @@ impl Host {
                     crate::dlssfg::before_resize();
                     crate::slfg::resizing();
                     if request_fullscreen_state(p.hwnd, &p.swap_chain, want) {
+                        EXCLUSIVE_FAILS.store(0, Ordering::Relaxed);
                         *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         p.fullscreen = want;
                         moved = true;
-                        tracing::info!(fullscreen = want, frame, "swap chain: DXGI's own full-screen state changed");
-                    } else {
-                        *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-                        tracing::warn!(
+                        tracing::info!(
                             fullscreen = want,
                             frame,
-                            "swap chain: DXGI's own full-screen state not changed; falling back to borderless"
+                            "swap chain: DXGI's own full-screen state changed"
                         );
-                        // A window who never answered the request is not
-                        // going to be dragged into full screen by us.
-                        EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-                        EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                    } else {
+                        *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                        let fails = EXCLUSIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                        let give_up = fails >= 3;
+                        if give_up {
+                            tracing::warn!(
+                                fullscreen = want, frame, fails, foreground,
+                                "swap chain: full-screen state not changed; giving up, staying borderless"
+                            );
+                        } else {
+                            tracing::warn!(
+                                fullscreen = want, frame, fails, foreground,
+                                "swap chain: full-screen state not changed; falling back to borderless and trying again"
+                            );
+                        }
+                        // Keep wanting the mode after the first frame: the
+                        // window thread can still be starting its message
+                        // pump. Three failures mean it is never going to
+                        // answer, so hand the mode back to Alt+Enter.
+                        if give_up {
+                            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                            EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                        }
                         p.fullscreen = false;
                         moved = true;
                         let _ = unsafe {
-                            PostMessageW(
-                                Some(p.hwnd),
-                                WM_APP_BORDERLESS,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
+                            PostMessageW(Some(p.hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0))
                         };
                     }
                 } else if observed != p.fullscreen {
