@@ -2147,7 +2147,7 @@ fn reconcile_thread_cursor() {
     }
     if mnk_enabled() {
         // A mouse drives again: give its pointer back.
-        show_cursor_after_pad();
+        show_pad_cursor_on_this_thread();
         drop_pad_cursor_timer();
     }
 }
@@ -2539,48 +2539,15 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
-/// The window the pad's cursor timer runs on (0: none), and its id. The timer
-/// is what makes the hiding independent of other messages: a borderless
-/// window with a pad in hand may see none for a long time, and a title's wait
-/// cursor would sit there through it.
-#[cfg(windows)]
-static PAD_CURSOR_TIMER_HWND: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(windows)]
-const PAD_CURSOR_TIMER: usize = 0x4C50;
-
-#[cfg(windows)]
-fn ensure_pad_cursor_timer(hwnd: usize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
-    if hwnd == 0 || PAD_CURSOR_TIMER_HWND.load(Ordering::Acquire) == hwnd {
-        return;
-    }
-    // SAFETY: a timer for the window whose messages this thread handles.
-    unsafe {
-        SetTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER, 250, None);
-    }
-    PAD_CURSOR_TIMER_HWND.store(hwnd, Ordering::Release);
-}
-
-#[cfg(windows)]
-fn drop_pad_cursor_timer() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
-    let hwnd = PAD_CURSOR_TIMER_HWND.swap(0, Ordering::AcqRel);
-    if hwnd != 0 {
-        // SAFETY: the timer set on this window.
-        unsafe {
-            KillTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER);
-        }
-    }
-}
-
+/// Whether a `WM_SETCURSOR` in pad mode asks for the pointer to be cleared:
+/// in the client area of a foreground window.
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
-/// Whether the pad's cursor is hidden at all (`LARP_HIDE_PAD_CURSOR=0`, `off`,
+/// Whether the pointer hiding is on at all (`LARP_HIDE_PAD_CURSOR=0`, `off`,
 /// `false`, `no`: no).
 #[cfg(windows)]
 fn hiding_pad_cursor() -> bool {
@@ -2591,51 +2558,174 @@ fn hiding_pad_cursor() -> bool {
     })
 }
 
-/// How many times this thread's display counter was lowered for the pad's
-/// cursor, to raise it back as often.
+/// When the pad last drove the game and when the mouse last did, on
+/// `super::now()`'s clock: the newer one owns the pointer.
 #[cfg(windows)]
-static PAD_CURSOR_HIDES: AtomicUsize = AtomicUsize::new(0);
+static LAST_PAD_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_MOUSE_US: AtomicU64 = AtomicU64::new(0);
+/// The position an uncaptured `WM_MOUSEMOVE` last reported (`u64::MAX`: none).
+/// Windows repeats one on a focus change, and `SetCursorPos` makes one.
+#[cfg(windows)]
+static LAST_MOUSE_POS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Hides the pointer on the window's thread while a pad drives the game,
-/// whatever cursor the title set.
-///
-/// `WM_SETCURSOR` alone is not enough: a title that calls
-/// `SetCursor(IDC_WAIT)` while it streams or opens the map sets it with no
-/// such message following, and the spinner then stays up until something
-/// replaces it — which, with no mouse messages, is nothing. `ShowCursor`
-/// lowers this thread's display counter instead, which no cursor image
-/// survives, and `GetCursorInfo` reads the truth back on each message, so a
-/// title that shows the pointer again is hidden again.
+/// A pad actively driving: buttons, a trigger past half, a stick past 0.6 (a
+/// resting stick's drift stays under that). Called from the poll, and the only
+/// thing that hands the pointer to the pad.
 #[cfg(windows)]
-fn hide_cursor_for_pad() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CURSORINFO, CURSOR_SHOWING, GetCursorInfo, ShowCursor, SetCursor};
-    if !hiding_pad_cursor() {
+pub(crate) fn note_pad_activity() {
+    LAST_PAD_US.store(super::now(), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn note_mouse_active() {
+    LAST_MOUSE_US.store(super::now(), Ordering::Relaxed);
+}
+
+/// Records real mouse input for the arbitration: buttons straight away, motion
+/// only once an uncaptured move changes the position by 2 pixels (a repeated or
+/// synthetic move is not a mouse in use).
+#[cfg(windows)]
+fn note_mouse_message(message: u32, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+        | wm::WM_MOUSEWHEEL => note_mouse_active(),
+        wm::WM_MOUSEMOVE => {
+            let x = i32::from((lparam as u16) as i16);
+            let y = i32::from(((lparam as usize >> 16) as u16) as i16);
+            let packed = (u64::from(x as u32) << 32) | u64::from(y as u32);
+            let last = LAST_MOUSE_POS.swap(packed, Ordering::Relaxed);
+            if last == u64::MAX {
+                return;
+            }
+            let (px, py) = ((last >> 32) as u32 as i32, (last as u32) as i32);
+            if (x - px).abs() + (y - py).abs() >= 2 {
+                note_mouse_active();
+            }
+        }
+        wm::WM_SETFOCUS | wm::WM_KILLFOCUS => {
+            LAST_MOUSE_POS.store(u64::MAX, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// How long a still mouse leaves the pointer to the pad's side.
+#[cfg(windows)]
+const AUTO_CURSOR_IDLE_US: u64 = 2_000_000;
+
+/// Whether the pad owns the pointer now. On the map and in the F10 menu only
+/// the newer input decides, so a mouse reading a map keeps its pointer; on the
+/// game's own screens a mouse still for [`AUTO_CURSOR_IDLE_US`] gives it up.
+#[cfg(windows)]
+fn pad_owns_pointer(on_map_or_menu: bool) -> bool {
+    let pad = LAST_PAD_US.load(Ordering::Relaxed);
+    let mouse = LAST_MOUSE_US.load(Ordering::Relaxed);
+    if on_map_or_menu {
+        mouse == 0 || pad > mouse
+    } else {
+        pad > mouse || super::now().saturating_sub(mouse) >= AUTO_CURSOR_IDLE_US
+    }
+}
+
+// The window this thread has lowered its display counter for, and the window
+// its timer runs on: per thread, as the counter is.
+#[cfg(windows)]
+thread_local! {
+    static PAD_HIDDEN_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAD_TIMER_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+const PAD_CURSOR_TIMER: usize = 0x4C50;
+
+/// Whether the pointer is over the window's client area (over its title bar or
+/// border the class's own cursor belongs there, not this hiding).
+#[cfg(windows)]
+fn cursor_in_client_area(hwnd: usize) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    let mut at = POINT::default();
+    let mut client = windows_sys::Win32::Foundation::RECT::default();
+    // SAFETY: plain queries on a window this thread handles.
+    unsafe {
+        if GetCursorPos(&mut at) == 0 || GetClientRect(hwnd as *mut std::ffi::c_void, &mut client) == 0 {
+            return false;
+        }
+        ScreenToClient(hwnd as *mut std::ffi::c_void, &mut at);
+    }
+    at.x >= 0 && at.y >= 0 && at.x < client.right && at.y < client.bottom
+}
+
+/// Hides the pointer on this thread -- the window's own -- whatever cursor the
+/// title set. `WM_SETCURSOR` alone misses a title that calls
+/// `SetCursor(IDC_WAIT)` while it streams or opens the map: no such message
+/// follows, and the spinner then stays until something replaces it.
+#[cfg(windows)]
+fn hide_pad_cursor_on_this_thread(hwnd: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CURSORINFO, CURSOR_SHOWING, GetCursorInfo, SetCursor};
+    if !hiding_pad_cursor() || hwnd == 0 {
         return;
     }
     let mut info = CURSORINFO {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: a plain query and this thread's own display counter.
-    unsafe {
-        if GetCursorInfo(&mut info) == 0 || info.flags & CURSOR_SHOWING == 0 {
-            return;
-        }
-        ShowCursor(0);
-        SetCursor(std::ptr::null_mut());
+    let already = PAD_HIDDEN_HWND.with(|cell| cell.get()) == hwnd;
+    // SAFETY: a plain query; the display counter is this thread's.
+    let visible = unsafe { GetCursorInfo(&mut info) != 0 && info.flags & CURSOR_SHOWING != 0 };
+    if already && !visible {
+        return;
     }
-    PAD_CURSOR_HIDES.fetch_add(1, Ordering::Relaxed);
+    os_hide_cursor();
+    // SAFETY: the window's thread, its own cursor.
+    unsafe { SetCursor(std::ptr::null_mut()) };
+    PAD_HIDDEN_HWND.with(|cell| cell.set(hwnd));
 }
 
-/// Raises the display counter back for every lowering [`hide_cursor_for_pad`]
-/// did (nothing when there was none), for when a mouse takes over again.
+/// Gives the pointer back (a mouse took over, the mouse is captured, or the
+/// pointer is over the frame). The counter is walked back to 0 by
+/// [`os_show_cursor`], whatever it was.
 #[cfg(windows)]
-fn show_cursor_after_pad() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
-    let lowered = PAD_CURSOR_HIDES.swap(0, Ordering::Relaxed);
-    for _ in 0..lowered {
-        // SAFETY: this thread's display counter, lowered as often.
-        unsafe { ShowCursor(1) };
+fn show_pad_cursor_on_this_thread() {
+    if PAD_HIDDEN_HWND.with(|cell| cell.replace(0)) != 0 && thread_hidden_by_hwnd() == 0 {
+        os_show_cursor();
+    }
+}
+
+/// A timer, so the hiding does not depend on other messages: a borderless
+/// window with a pad in hand may see none for a long time.
+#[cfg(windows)]
+fn ensure_pad_cursor_timer(hwnd: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    if hwnd == 0 {
+        return;
+    }
+    let current = PAD_TIMER_HWND.with(|cell| cell.get());
+    if current == hwnd {
+        return;
+    }
+    // SAFETY: timers of the windows this thread handles.
+    unsafe {
+        if current != 0 {
+            KillTimer(current as *mut std::ffi::c_void, PAD_CURSOR_TIMER);
+        }
+        SetTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER, 250, None);
+    }
+    PAD_TIMER_HWND.with(|cell| cell.set(hwnd));
+}
+
+#[cfg(windows)]
+fn drop_pad_cursor_timer() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+    let hwnd = PAD_TIMER_HWND.with(|cell| cell.replace(0));
+    if hwnd != 0 {
+        // SAFETY: the timer this thread set.
+        unsafe {
+            KillTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER);
+        }
     }
 }
 
@@ -2656,6 +2746,10 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
+        drop_pad_cursor_timer();
+        show_pad_cursor_on_this_thread();
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -2666,7 +2760,9 @@ pub fn handle_window_message(
         // A pad drives: no pointer, whatever cursor the title set last.
         // The timer keeps this up while nothing else reaches the window.
         ensure_pad_cursor_timer(target);
-        hide_cursor_for_pad();
+        if foreground {
+            hide_pad_cursor_on_this_thread(target);
+        }
         if message == wm::WM_TIMER && wparam == PAD_CURSOR_TIMER {
             return true;
         }
@@ -2700,6 +2796,38 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
+    // Whoever moved last owns the pointer (`auto`, the default): a pad that
+    // drove hands it over entirely, a still mouse gives it up after two
+    // seconds, and the map and the F10 menu keep it while a mouse uses them.
+    // This is what clears a title's wait cursor, which no message replaces.
+    let auto_foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+    if controls_mode() == ControlsMode::Auto && !owns_capture(target) {
+        note_mouse_message(message, lparam);
+    }
+    if controls_mode() == ControlsMode::Auto && !owns_capture(target) && auto_foreground {
+        if pad_owns_pointer(menu_open || on_map) {
+            ensure_pad_cursor_timer(target);
+            if message == wm::WM_SETCURSOR {
+                if (lparam as u16) == wm::HTCLIENT as u16 {
+                    hide_pad_cursor_on_this_thread(target);
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    return true;
+                }
+                // Over the frame or the resize edge the class's own cursor
+                // belongs there.
+                show_pad_cursor_on_this_thread();
+            } else if cursor_in_client_area(target) {
+                hide_pad_cursor_on_this_thread(target);
+            } else {
+                show_pad_cursor_on_this_thread();
+            }
+            if message == wm::WM_TIMER && wparam == PAD_CURSOR_TIMER {
+                return true;
+            }
+        } else {
+            show_pad_cursor_on_this_thread();
+        }
+    }
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);

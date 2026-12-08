@@ -951,6 +951,17 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
+        // A pad actually driving -- buttons, a trigger past half, a stick past
+        // 0.6 (a resting stick's drift stays under) -- owns the pointer, which
+        // the mouse module then hides until a mouse moves again.
+        for pad in pads.iter().flatten() {
+            let sticks = pad.left_x.abs().max(pad.left_y.abs()).max(pad.right_x.abs()).max(pad.right_y.abs());
+            if pad.buttons != 0 || pad.left_trigger > 0.5 || pad.right_trigger > 0.5 || sticks > 0.6 {
+                #[cfg(windows)]
+                mouse::note_pad_activity();
+                break;
+            }
+        }
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
