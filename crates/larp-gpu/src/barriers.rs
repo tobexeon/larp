@@ -763,6 +763,7 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
+    #[cfg(feature = "diagnostics")]
     fn widen(&mut self) {
         for g in &mut self.kept {
             let before = *g;
@@ -851,15 +852,17 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if backing.has_twin() {
+        let [from, to] = r.layout;
+        if backing.has_twin() && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS) {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
+            // entry orders the depth texture's. Only when the layout goes in
+            // or out of UNORDERED_ACCESS: a depth-only transition would widen
+            // to ACCESS_COMMON full-GPU cache flushes for nothing.
             self.take(Global { sync: r.sync, access: r.access });
         }
         if let Some(twin) = backing.twin {
-            let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -989,6 +992,11 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// Before the clamp's dispatch (`crate::indirect::clamp_into_at`), so only
+    /// the ~11 `OVER` split dispatches pay for a compute/SRV barrier instead of
+    /// widening every `SYNC_EXECUTE_INDIRECT` barrier across the entire frame.
+    #[allow(dead_code)]
+    ClampBefore,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -996,6 +1004,7 @@ pub(crate) enum Wait {
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
+    #[allow(dead_code)]
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
@@ -1020,6 +1029,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::ClampBefore => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1035,6 +1048,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::ClampBefore => "before a clamp",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1046,13 +1060,85 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::ClampBefore | Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// Records a targeted `D3D12_BARRIER_TYPE_BUFFER` barrier for `wait` scoped
+/// strictly to `buffers` (deduplicated by raw COM pointer) instead of a full
+/// global barrier, so unrelated GPU render/RT work is not stalled.
+pub(crate) fn wait_buffers(
+    list: &HostList,
+    wait: Wait,
+    buffers: &[&windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+) {
+    if buffers.is_empty() {
+        return;
+    }
+    let g = wait.global();
+    #[cfg(feature = "diagnostics")]
+    {
+        let line = || format!("wait (ours, {}): {} buffer barriers {}", wait.name(), buffers.len(), g.text());
+        list.note_op(line);
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+    #[repr(C)]
+    struct BufferBarrier {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: *mut std::ffi::c_void,
+        offset: u64,
+        size: u64,
+    }
+    const _: () = assert!(
+        std::mem::size_of::<BufferBarrier>()
+            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+    );
+    let mut entries = [const {
+        BufferBarrier {
+            sync: [0; 2],
+            access: [0; 2],
+            resource: std::ptr::null_mut(),
+            offset: 0,
+            size: u64::MAX,
+        }
+    }; 4];
+    let mut count = 0usize;
+    for res in buffers {
+        let raw = res.as_raw();
+        if entries[..count].iter().any(|e| e.resource == raw) {
+            continue;
+        }
+        if count < entries.len() {
+            entries[count] = BufferBarrier {
+                sync: g.sync,
+                access: g.access,
+                resource: raw,
+                offset: 0,
+                size: u64::MAX,
+            };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: count as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: entries.as_ptr().cast(),
+        },
+    };
+    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
+    // layout (checked at compile time) and `buffers` outlive the call.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1116,6 +1202,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        // Only widen every EXECUTE_INDIRECT barrier in diagnostics builds where
+        // `indirect::record_check` runs on exempt dispatches; in release builds
+        // only the ~11 `OVER` split dispatches run the clamp CS and emit
+        // `Wait::ClampBefore` locally.
+        #[cfg(feature = "diagnostics")]
         read.widen();
         read.host_access();
         read.coalesce_globals();
