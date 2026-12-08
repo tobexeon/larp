@@ -1902,6 +1902,10 @@ fn take_queued_pieces<T>(
 /// `Host::submit` can batch them with disjoint `small_send` copies in one
 /// `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    crate::prof::feed(|| take_for_send_inner(number))
+}
+
+fn take_for_send_inner(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     thread_local! {
         static DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         static BLOCKS_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };

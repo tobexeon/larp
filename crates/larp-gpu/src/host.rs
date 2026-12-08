@@ -15689,6 +15689,7 @@ impl Meter {
                 at(&steps, 0.95),
                 at(&steps, 1.0),
             );
+            crate::prof::line(times.len() as u64);
         }
         times.clear();
         self.intervals = times;
