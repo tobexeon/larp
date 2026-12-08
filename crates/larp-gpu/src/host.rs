@@ -17941,6 +17941,9 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // A pad, or a resting mouse, wants no pointer (a title's wait cursor
+        // would otherwise stay up until something replaces it).
+        keep_cursor_hidden(p.hwnd);
         // DXGI's own full-screen state ([`EXCLUSIVE_WANTED`]): the full screen
         // a driver's G-SYNC setting covers even when it is left at its default
         // "full screen only", which a borderless window is not. The state is
@@ -19568,6 +19571,55 @@ fn report_key_switch(switched: Option<&fn(bool)>) {
 /// brings it back, and what the brush paints can show until the swap
 /// chain's next picture: SDR white over an HDR10 picture, most visible
 /// where the title presents slowly, as on its pause screen.
+/// How long the mouse may stay still before the pointer is cleared: a pad in
+/// hand, or a mouse resting, wants no pointer; three seconds of movement is a
+/// mouse in use.
+const CURSOR_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Clears the pointer once the mouse has not moved for [`CURSOR_IDLE`], while
+/// the window is foreground.
+///
+/// A pad-driven session never moves the mouse, and a title that sets the wait
+/// cursor while it loads (streaming, the map) leaves it on screen until
+/// something replaces it: nothing does, with no mouse messages. Clearing it
+/// here also covers every other cursor a title sets and forgets. Moving the
+/// mouse brings back the ordinary arrow (the window procedure's cursor), and
+/// this leaves it alone until the mouse rests again.
+///
+/// `LARP_HIDE_IDLE_CURSOR=0` (or `off`, `false`, `no`) turns it off.
+fn keep_cursor_hidden(hwnd: HWND) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, SetCursor};
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_HIDE_IDLE_CURSOR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !on {
+        return;
+    }
+    // SAFETY: plain thread-state Win32 queries and a null cursor.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return;
+        }
+        static LAST: Mutex<Option<(i32, i32, std::time::Instant)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let still = matches!(*last, Some((x, y, since))
+            if x == at.x && y == at.y && since.elapsed() >= CURSOR_IDLE);
+        if !matches!(*last, Some((x, y, _)) if x == at.x && y == at.y) {
+            *last = Some((at.x, at.y, std::time::Instant::now()));
+        }
+        if still {
+            SetCursor(None);
+        }
+    }
+}
+
 pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
     use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC};
     if message != WM_ERASEBKGND {
