@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -153,14 +153,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, id),
-    );
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
 }
 
@@ -285,7 +283,17 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    /// The title's handle: what a read with no handle of its own falls back
+    /// to, and where the others are reopened from.
     file: std::fs::File,
+    /// Handles the workers read through, reopened from `file` and given
+    /// back after each read. A synchronous handle runs one read at a time,
+    /// so workers sharing `file` would wait for each other's reads.
+    readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: `file` is on a drive that seeks (or one
+    /// the host can't tell), or the host refused to reopen it. Reads that
+    /// find `readers` empty go through `file`, one at a time as before.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -298,12 +306,6 @@ struct File {
     /// Whether this file is still worth reading unbuffered: cleared once the
     /// host refuses one, so the rest of it reads through the cache.
     direct_ok: AtomicBool,
-    /// Handles opened again from `file`, each when first read through
-    /// (`None` in a slot: the host refused; the read goes through `file`).
-    /// None for `Io::One`, one for `Io::Overlapped`, `Io::Direct` and
-    /// `Io::DirectOverlapped`, and one for each worker index for
-    /// `Io::Handles`.
-    others: Box<[OnceLock<Option<std::fs::File>>]>,
 }
 
 /// How files are read (`LARP_DSTORAGE_IO`), chosen once per process.
@@ -382,41 +384,92 @@ impl Io {
 const MAX_WORKERS: usize = 64;
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
-        File::with_io(file, id, Io::chosen())
-    }
-
-    fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
-        let others = match io {
-            Io::One => 0,
-            Io::Handles => MAX_WORKERS,
-            Io::Overlapped | Io::Direct | Io::DirectOverlapped => 1,
-        };
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to,
+    /// and always where the chosen [`Io`] asks for a handle of their own.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> File {
+        let io = Io::chosen();
+        // `Io::One` reads as it always did, through `file`; the modes that ask
+        // for a handle of their own get one even on a drive that pays for
+        // seeks, since that is what they are for.
+        let own_handles = !matches!(io, Io::One);
         let size = file.metadata().ok().map(|meta| meta.len());
         File {
             file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(!(own_handles || seeks == Some(false))),
             id,
             io,
             size,
             direct_ok: AtomicBool::new(true),
-            others: (0..others).map(|_| OnceLock::new()).collect(),
         }
     }
 
-    /// Reads at `offset`, as [`FileExt::seek_read`], through the handle
-    /// this thread reads this file through.
+    /// The same file read the given way (the tests pick a mode, the title
+    /// gets the one `LARP_DSTORAGE_IO` chose).
+    #[cfg(test)]
+    fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
+        let own_handles = !matches!(io, Io::One);
+        let size = file.metadata().ok().map(|meta| meta.len());
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(!own_handles),
+            id,
+            io,
+            size,
+            direct_ok: AtomicBool::new(true),
+        }
+    }
+
+    /// A handle of its own for one read: a returned one, else `file` reopened
+    /// with the flags [`Io`] reads through (`None` if the host refuses; read
+    /// through `file` then).
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        let reopened = reopen(&self.file, read_flags(self.io));
+        if reopened.is_none() {
+            // Never asked again: the read goes through the title's handle.
+            self.no_readers.store(true, Ordering::Relaxed);
+        }
+        reopened
+    }
+
+    /// Gives a handle back after a read, kept for the next one.
+    fn give_back(&self, reader: std::fs::File) {
+        let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_READERS {
+            pool.push(reader);
+        }
+    }
+
+    /// Reads at `offset`, as [`FileExt::seek_read`], through a handle of this
+    /// thread's own where one may be had.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let reader = self.reader();
+        let handle = reader.as_ref().unwrap_or(&self.file);
+        let result = self.read_on(handle, out, offset);
+        if let Some(reader) = reader {
+            self.give_back(reader);
+        }
+        result
+    }
+
+    fn read_on(&self, handle: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         if self.io.unbuffered() && self.direct_ok.load(Ordering::Relaxed) {
-            return self.read_aligned(out, offset);
+            return self.read_aligned(handle, out, offset);
         }
-        match (self.io.overlapped(), self.other_handle()) {
-            (true, Some(file)) => match done_event() {
-                Some(done) => read_overlapped(file, done, out, offset),
-                // No event for this thread: the title's handle reads it.
-                None => self.file.seek_read(out, offset),
-            },
-            (_, file) => file.unwrap_or(&self.file).seek_read(out, offset),
+        if self.io.overlapped() {
+            if let Some(done) = done_event() {
+                return read_overlapped(handle, done, out, offset);
+            }
         }
+        handle.seek_read(out, offset)
     }
 
     /// Reads at `offset` unbuffered, in a window of whole sectors ([`ALIGN`])
@@ -426,8 +479,8 @@ impl File {
     /// The file's last, partly filled sector cannot be read unbuffered, and
     /// a host that refuses one (a compressed file, say) is not asked again:
     /// both go through the cache, as every other mode does.
-    fn read_aligned(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        let (Some(file), Some(size)) = (self.other_handle(), self.size) else {
+    fn read_aligned(&self, file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let Some(size) = self.size else {
             return self.file.seek_read(out, offset);
         };
         let done = if self.io == Io::DirectOverlapped {
@@ -475,19 +528,10 @@ impl File {
             }
         }
     }
-
-    /// The handle opened again for this thread (`Io::Handles`: a worker's
-    /// own; other threads have none) or for all of them.
-    fn other_handle(&self) -> Option<&std::fs::File> {
-        let slot = match self.io {
-            Io::One => return None,
-            Io::Handles => this_worker().and_then(|i| self.others.get(i)),
-            Io::Overlapped | Io::Direct | Io::DirectOverlapped => self.others.first(),
-        }?;
-        slot.get_or_init(|| reopen(&self.file, read_flags(self.io)))
-            .as_ref()
-    }
 }
+
+/// How many reopened handles a file keeps between reads.
+const MAX_READERS: usize = 64;
 
 thread_local! {
     /// This thread's worker index, given when it starts ([`scheduler`]);
@@ -644,6 +688,67 @@ fn aligned(buffer: &mut [u8], len: usize) -> &mut [u8] {
     let off = base.wrapping_neg() & (ALIGN - 1);
     debug_assert!(off + len <= buffer.len(), "{off} + {len} over {}", buffer.len());
     &mut buffer[off..off + len]
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1868,18 +1973,19 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.read_at(&mut out[done..], request.offset + done as u64) {
+        match state.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
-    }
+    };
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1993,19 +2099,17 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-io-slots-{}.bin", std::process::id()));
         std::fs::write(&path, [7u8; 64]).unwrap();
         let open = |io| File::with_io(std::fs::File::open(&path).unwrap(), None, io);
-        assert_eq!(open(Io::One).others.len(), 0);
-        assert_eq!(open(Io::Overlapped).others.len(), 1);
-        assert_eq!(open(Io::Direct).others.len(), 1);
-        assert_eq!(open(Io::DirectOverlapped).others.len(), 1);
-        assert_eq!(open(Io::Handles).others.len(), MAX_WORKERS);
-        // A thread that is no worker reads `handles` through the title's
-        // handle, and `one` never opens another.
-        let file = open(Io::Handles);
+        // `one` reads through the title's handle; every other mode asks for a
+        // handle of its own, opened on the first read and kept after it.
         let mut out = [0u8; 8];
-        assert_eq!(file.read_at(&mut out, 4).unwrap(), 8);
-        assert!(file.others.iter().all(|slot| slot.get().is_none()));
         let file = open(Io::One);
-        assert_eq!(file.read_at(&mut out, 0).unwrap(), 8);
+        assert_eq!(file.read_at(&mut out, 4).unwrap(), 8);
+        assert!(file.readers.lock().unwrap().is_empty(), "one opens none");
+        for io in [Io::Handles, Io::Overlapped, Io::Direct, Io::DirectOverlapped] {
+            let file = open(io);
+            assert_eq!(file.read_at(&mut out, 4).unwrap(), 8, "{io:?}");
+            assert_eq!(file.readers.lock().unwrap().len(), 1, "{io:?}");
+        }
         std::fs::remove_file(&path).ok();
     }
 
@@ -2053,16 +2157,14 @@ mod queue_tests {
             for thread in threads {
                 thread.join().unwrap();
             }
-            let opened = file
-                .others
-                .iter()
-                .filter(|s| s.get().is_some_and(Option::is_some));
-            let expected = match io {
-                Io::One => 0,
-                Io::Handles => 4,
-                Io::Overlapped | Io::Direct | Io::DirectOverlapped => 1,
-            };
-            assert_eq!(opened.count(), expected, "{io:?}");
+            // `one` neither opens nor keeps a handle; the other modes keep
+            // one for every reader that had one out (five threads, four of
+            // them workers: the count is the pool's, not a fixed number).
+            let kept = file.readers.lock().unwrap().len();
+            match io {
+                Io::One => assert_eq!(kept, 0, "one keeps none"),
+                _ => assert!((1..=5).contains(&kept), "{io:?} kept {kept}"),
+            }
         }
         std::fs::remove_file(&path).ok();
     }
@@ -2102,16 +2204,9 @@ mod queue_tests {
                 })
                 .join()
                 .unwrap();
-                let opened = file
-                    .others
-                    .iter()
-                    .filter(|s| s.get().is_some_and(Option::is_some))
-                    .count();
+                let kept = file.readers.lock().unwrap().len();
                 let expected = usize::from(io != Io::One && !exclusive);
-                assert_eq!(
-                    opened, expected,
-                    "{io:?}, held without sharing: {exclusive}"
-                );
+                assert_eq!(kept, expected, "{io:?}, held without sharing: {exclusive}");
             }
         }
         std::fs::remove_file(&path).ok();
@@ -2257,6 +2352,116 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    /// Workers reading one file at once each read through a handle of
+    /// their own, which is kept for the next read.
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::with_io(std::fs::File::open(&path).unwrap(), None, Io::Handles);
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.stream_position().unwrap(), 0);
+        state.readers.lock().unwrap().extend([a, b]);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen (here: held without sharing)
+    /// stops trying and reads through its own handle, to the end and past.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state =
+            File::with_io(std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(), None, Io::Handles);
+        // A handle of its own is asked for; the host may refuse it (the file
+        // is held without sharing) and the read then goes through `file`.
+        let own = state.reader();
+        if own.is_none() {
+            assert!(state.no_readers.load(Ordering::Relaxed));
+        }
+        drop(own);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
