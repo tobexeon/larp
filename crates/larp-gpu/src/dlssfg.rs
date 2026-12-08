@@ -1671,6 +1671,41 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// Whether the pictures come from the colour without the interface and
+    /// the interface is put back over the generated frames by
+    /// [`crate::mvfg::interface`] afterwards (`recompose_interface`): NGX is
+    /// then never given a picture with an interface in it, so it cannot
+    /// interpolate one.
+    recompose: bool,
+}
+
+/// Whether the layer hands the frame generator the picture without the
+/// interface and puts the interface back over its frames itself, instead of
+/// leaving it to NGX's `DLSSG.HUDLess` (`LARP_FG_UI_RECOMPOSITE=0` restores
+/// that path).
+///
+/// NGX builds its frames from `DLSSG.Backbuffer` along the motion vectors it
+/// is given, and an interface has none: on a menu whose highlight slides, the
+/// interface is interpolated with the scene and warps, which a HUD-less
+/// picture alone does not stop as long as the generator still reads the one
+/// with the interface in it.
+fn recompose_interface() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_UI_RECOMPOSITE") {
+        Ok(v) => !matches!(v.trim(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    })
+}
+
+impl<'a> Evaluation<'a> {
+    /// The picture the generator interpolates: the one without the interface
+    /// when that interface is put back over its frames afterwards.
+    fn interpolated_picture(&self) -> &'a ID3D12Resource {
+        match (self.recompose, self.hudless) {
+            (true, Some(hudless)) => hudless,
+            _ => &self.pictures.kept,
+        }
+    }
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1686,12 +1721,18 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.Backbuffer", e.interpolated_picture().as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
-        e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
+        if e.recompose {
+            // The picture itself is the HUD-less one; an interface handed here
+            // as well would be interpolated twice.
+            std::ptr::null_mut()
+        } else {
+            e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void)
+        },
     );
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
@@ -2156,6 +2197,16 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                planes = over.len(),
+                hudless = hudless.is_some(),
+                "frame generation: this present's pictures (planes, and a colour without the interface)"
+            );
+        }
+    }
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2216,12 +2267,37 @@ pub(crate) fn present(
                             count: each,
                             color_space,
                             hudless: hudless.as_ref(),
+                            recompose: hudless.is_some() && recompose_interface(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));
                                 break;
+                            }
+                        }
+                        // The interface put back over the frames generated from
+                        // pictures without it, where it was, so it does not
+                        // move with the scene (`crate::mvfg::interface`).
+                        if evaluation.recompose && failure.is_none() {
+                            if let Some(hudless) = hudless.as_ref() {
+                                if let Err(why) =
+                                    crate::mvfg::interface(list, &pictures.kept, hudless, &pictures.generated, size, format)
+                                {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("frame generation: the interface not put back ({why})");
+                                    }
+                                } else {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::info!(
+                                            size = format_args!("{}x{}", size[0], size[1]),
+                                            format = format.0,
+                                            "frame generation: the interface put back over the generated frames (first time)"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
