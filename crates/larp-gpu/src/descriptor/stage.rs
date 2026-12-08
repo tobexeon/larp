@@ -2633,6 +2633,7 @@ mod tests {
                 why: 0,
             },
             view: View::Constant(0, 256),
+            is_texture: false,
             key,
             range,
             stamp: 0,
