@@ -1676,6 +1676,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2426,6 +2427,22 @@ pub(crate) fn frame_thread() {
     }
 }
 
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what a thread nobody waits for calls first: the layer's reaper, its
+/// caption reader. Placement puts them where they cannot stand in a frame's
+/// way (`LARP_XLATE_PLACE=slow-first`, `LARP_ECOQOS=1`).
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Called first by such a thread.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -3165,6 +3182,29 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
+        // The driver's background shader work (its "D3D Background Thread"s
+        // compiling shaders again for minutes after pipelines were made or
+        // loaded) is off with `LARP_D3D12_BACKGROUND=0`: while those threads
+        // ran, the same shot took 1,000-1,200 ms a frame.
+        if std::env::var("LARP_D3D12_BACKGROUND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        {
+            match device.cast::<ID3D12Device6>() {
+                Ok(d6) => match d6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                ) {
+                    Ok(()) => tracing::info!(
+                        "host device: the driver's background shader work is off (LARP_D3D12_BACKGROUND=0)"
+                    ),
+                    Err(error) => tracing::debug!(%error, "host device: the background work would not be turned off"),
+                },
+                Err(error) => tracing::debug!(%error, "host device: no ID3D12Device6 for the background work switch"),
+            }
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -16020,6 +16060,7 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    background_thread();
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
