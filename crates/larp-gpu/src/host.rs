@@ -6,8 +6,8 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -15000,6 +15000,111 @@ static SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// present and moves the swap chain there or back, since a swap chain is not
 /// thread safe and a move must wait for every held back buffer.
 static EXCLUSIVE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the startup mode was exclusive, as opposed to the mode having
+/// been pinned afterwards. Only that mode answers Alt+Enter by toggling
+/// DXGI's full-screen state; a fallback to borderless clears it.
+static EXCLUSIVE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// The swap chain is moved into or out of DXGI's full-screen state by the
+/// thread that owns the window. A title thread that called
+/// `SetFullscreenState` itself deadlocked with the window thread's message
+/// pump (frame 1, no frame begun for 20 s). The title thread instead leaves
+/// a cloned reference in `FS_JOB`, posts `WM_APP_FULLSCREEN`, and waits with
+/// a bound; the window thread takes the job, makes the call, and answers on
+/// the job's own condvar. No presenter lock is ever taken by the window
+/// thread, and a timeout leaves the game running rather than hanging it.
+const WM_APP_FULLSCREEN: u32 = 0x8000 + 0x4E;
+
+struct FullscreenJob {
+    seq: u64,
+    swap_chain: IDXGISwapChain3,
+    want: bool,
+    done: Arc<(Mutex<Option<windows::core::Result<()>>>, Condvar)>,
+}
+// SAFETY: a cloned COM reference passed from one thread to the window
+// thread; it is held by only one of them at a time and the condvar orders
+// the answer. Rust drops the clone on whichever side ends up with it.
+unsafe impl Send for FullscreenJob {}
+
+static FS_JOB: Mutex<Option<FullscreenJob>> = Mutex::new(None);
+static FS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// When the last full-screen request failed or timed out. A failure is not
+/// retried every frame: a window taken in and out of full screen each frame
+/// flickers black, and a driver that refused once rarely changes its mind
+/// within the same second.
+static EXCLUSIVE_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Asks the window thread to make the full-screen change and waits, at most
+/// 1.5 s plus a 2 s grace for a call the window thread has already taken.
+/// Returns `false` on any failure or timeout: the caller then falls back to
+/// borderless instead of waiting on the game's thread.
+fn request_fullscreen_state(hwnd: HWND, swap_chain: &IDXGISwapChain3, want: bool) -> bool {
+    // The same thread as the window: SendMessage is inlined, no other
+    // thread's message pump can be involved, so the direct call is safe.
+    // SAFETY: plain thread-id queries.
+    let window_thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let here = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    if window_thread != 0 && window_thread == here {
+        // SAFETY: our swap chain, and no back buffer is held by the caller.
+        return unsafe { swap_chain.SetFullscreenState(want, None) }.is_ok();
+    }
+
+    let seq = FS_SEQ.fetch_add(1, Ordering::Relaxed);
+    let done = Arc::new((Mutex::new(None), Condvar::new()));
+    {
+        let mut slot = FS_JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return false; // a previous request was not answered yet
+        }
+        *slot = Some(FullscreenJob {
+            seq,
+            swap_chain: swap_chain.clone(),
+            want,
+            done: done.clone(),
+        });
+    }
+    // SAFETY: a plain post to the window of this swap chain.
+    if unsafe { PostMessageW(Some(hwnd), WM_APP_FULLSCREEN, WPARAM(usize::from(want)), LPARAM(seq as isize)) }.is_err() {
+        drop(FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take());
+        return false;
+    }
+    let (lock, cv) = &*done;
+    let answer = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, timed_out) = cv
+            .wait_timeout_while(guard, std::time::Duration::from_millis(1500), |a| a.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() && timed_out.timed_out() {
+            None
+        } else {
+            guard.clone()
+        }
+    };
+    if answer.is_none() {
+        // Either the window thread never pumped the message (take the job
+        // back and drop its reference) or it is inside the driver call
+        // (leave it alone; it will release the reference when it returns).
+        if let Some(job) = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(job);
+            tracing::warn!(seq, want, "full screen: the window thread did not take the request in 1.5 s");
+            return false;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, timed_out) = cv
+            .wait_timeout_while(guard, std::time::Duration::from_millis(2000), |a| a.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        let answer = guard.clone();
+        drop(guard);
+        if timed_out.timed_out() && answer.is_none() {
+            tracing::error!(seq, want, "full screen: the window thread is still inside SetFullscreenState");
+            return false;
+        }
+        return answer.is_some_and(|r| r.is_ok());
+    }
+    answer.is_some_and(|r| r.is_ok())
+}
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
@@ -17678,41 +17783,53 @@ impl Host {
             let read = unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) };
             let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
             if read.is_ok() {
-                let actual = actual.as_bool();
-                if want != actual {
+                let observed = actual.as_bool();
+                // DXGI drops its own full-screen state on Alt+Tab. Only ask
+                // to enter again while the window is foreground and alive,
+                // and never inside the second after a failure.
+                let ready = !want
+                    || (unsafe { GetForegroundWindow() } == p.hwnd && !unsafe { IsIconic(p.hwnd) }.as_bool());
+                let cooling = EXCLUSIVE_RETRY
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
+                if want != observed && (!want || (ready && !cooling)) {
                     // Nothing of ours may hold a back buffer across the move.
                     settle_now(WHY_SYNC);
                     crate::dlssfg::before_resize();
                     crate::slfg::resizing();
-                    // SAFETY: no back buffer is held; every submission was waited for.
-                    match unsafe { p.swap_chain.SetFullscreenState(want, None) } {
-                        Ok(()) => {
-                            p.fullscreen = want;
-                            moved = true;
-                            tracing::info!(
-                                fullscreen = want,
-                                frame,
-                                "swap chain: DXGI's own full-screen state changed"
-                            );
-                        }
-                        Err(e) => {
-                            // Not tried again every frame: a focus or mode
-                            // change brings the next attempt, and a swap chain
-                            // taken in and out of full screen per frame is a
-                            // black screen that flickers.
-                            tracing::warn!(
-                                error = %e,
-                                fullscreen = want,
-                                frame,
-                                "swap chain: DXGI's own full-screen state not changed"
-                            );
-                            if !want {
-                                EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-                            }
-                        }
+                    if request_fullscreen_state(p.hwnd, &p.swap_chain, want) {
+                        *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        p.fullscreen = want;
+                        moved = true;
+                        tracing::info!(fullscreen = want, frame, "swap chain: DXGI's own full-screen state changed");
+                    } else {
+                        *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                        tracing::warn!(
+                            fullscreen = want,
+                            frame,
+                            "swap chain: DXGI's own full-screen state not changed; falling back to borderless"
+                        );
+                        // A window who never answered the request is not
+                        // going to be dragged into full screen by us.
+                        EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                        EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                        p.fullscreen = false;
+                        moved = true;
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(p.hwnd),
+                                WM_APP_BORDERLESS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
                     }
-                } else {
-                    p.fullscreen = actual;
+                } else if observed != p.fullscreen {
+                    // DXGI changed the state itself (Alt+Tab, output change):
+                    // the buffers must be made again even at the same size.
+                    moved = true;
+                    p.fullscreen = observed;
                 }
             }
         }
@@ -18039,18 +18156,15 @@ impl Host {
             // the render thread (Issue #31 & Wine PR #23); DXGI's own
             // full-screen state is set by the render thread at the first
             // present, since a swap chain is not thread safe.
+            EXCLUSIVE_MODE.store(exclusive, Ordering::Relaxed);
             EXCLUSIVE_WANTED.store(exclusive, Ordering::Relaxed);
-            // Both kinds of full screen put the window over its monitor first:
-            // DXGI's own state takes it from there, and leaving that state
-            // leaves a window that already covers the screen.
             match display_mode.as_str() {
                 "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
+                    // No borderless post here: a `SetWindowPos` on the window
+                    // thread and the first `SetFullscreenState` on the title
+                    // thread used to send messages at each other and hang
+                    // frame 1. DXGI owns the window's size in this mode; a
+                    // failed switch falls back to borderless below.
                     tracing::info!(
                         mode = %display_mode,
                         "display mode: DXGI's own full-screen state, set at the first present"
@@ -19057,15 +19171,24 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
-        // In DXGI's own full-screen state the key leaves it, and the next
-        // present puts the window back as it was: the render thread moves a
-        // swap chain, never this one.
-        if EXCLUSIVE_WANTED.load(Ordering::Relaxed) {
-            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-            tracing::info!("Alt+Enter: leaving DXGI's own full-screen state");
-            return true;
+    if message == WM_APP_FULLSCREEN {
+        // The title thread leaves a cloned reference and waits on the job's
+        // condvar. Take it out of the slot first so a timeout on that side
+        // can either reclaim it or leave us alone without racing, then make
+        // the DXGI call on the thread that owns this window.
+        let job = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(FullscreenJob { seq, swap_chain, want, done }) = job {
+            // SAFETY: our swap chain, on the window's own thread, and no
+            // back buffer is held (the title thread drained before posting).
+            let result = unsafe { swap_chain.SetFullscreenState(want, None) };
+            tracing::info!(seq, want, error = ?result.as_ref().err(), "full screen: the window thread made the change");
+            let (lock, cv) = &*done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            cv.notify_all();
         }
+        return true;
+    }
+    if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
         }
@@ -19117,11 +19240,20 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        // On the window's own thread and synchronous: the style and place
-        // are changed and `WINDOWED` updated before it returns (only the
-        // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
-        report_key_switch(ON_ALT_ENTER.get());
+        if EXCLUSIVE_MODE.load(Ordering::Relaxed) {
+            // Only the wanted state changes on the window thread. The title
+            // thread makes the swap chain change at the next present, on
+            // this thread's behalf, with a bounded wait.
+            let want = !EXCLUSIVE_WANTED.load(Ordering::Relaxed);
+            EXCLUSIVE_WANTED.store(want, Ordering::Relaxed);
+            tracing::info!(want, "Alt+Enter: DXGI full-screen state toggled");
+        } else {
+            // On the window's own thread and synchronous: the style and place
+            // are changed and `WINDOWED` updated before it returns (only the
+            // menu's and the start's switches are posted, as `WM_APP_*`).
+            switch_borderless(HWND(hwnd));
+            report_key_switch(ON_ALT_ENTER.get());
+        }
     }
     true
 }
