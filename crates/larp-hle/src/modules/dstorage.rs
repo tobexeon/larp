@@ -291,10 +291,18 @@ struct File {
     id: Option<store::FileId>,
     /// How the workers read it ([`Io`]).
     io: Io,
+    /// Its length when opened, so an unbuffered read knows the window it may
+    /// ask for; `None` when the host would not say (those reads go through
+    /// the cache).
+    size: Option<u64>,
+    /// Whether this file is still worth reading unbuffered: cleared once the
+    /// host refuses one, so the rest of it reads through the cache.
+    direct_ok: AtomicBool,
     /// Handles opened again from `file`, each when first read through
     /// (`None` in a slot: the host refused; the read goes through `file`).
-    /// None for `Io::One`, one shared for `Io::Overlapped`, and one for each
-    /// worker index for `Io::Handles`.
+    /// None for `Io::One`, one for `Io::Overlapped`, `Io::Direct` and
+    /// `Io::DirectOverlapped`, and one for each worker index for
+    /// `Io::Handles`.
     others: Box<[OnceLock<Option<std::fs::File>>]>,
 }
 
@@ -311,19 +319,53 @@ enum Io {
     /// `overlapped`: one handle opened for overlapped reads, which the host
     /// serves side by side; each worker waits for its own.
     Overlapped,
+    /// `direct`: one handle opened for unbuffered reads, read in aligned
+    /// windows ([`ALIGN`]), so the host neither copies through the file
+    /// cache nor fills it with what is read once.
+    Direct,
+    /// `direct-overlapped`: the same unbuffered reads, overlapping.
+    DirectOverlapped,
 }
 
-/// The `LARP_DSTORAGE_IO` value's mode: `one`, `handles` or `overlapped`
-/// (trimmed, any case); unset or anything else is `one`.
+/// The `LARP_DSTORAGE_IO` value's mode: `one`, `handles`, `overlapped`,
+/// `direct` or `direct-overlapped` (trimmed, any case); unset or anything
+/// else is `one`.
 fn io_from(value: Option<&str>) -> Io {
     match value.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
         Some(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
+        Some(v) if v.eq_ignore_ascii_case("direct") => Io::Direct,
+        Some(v) if v.eq_ignore_ascii_case("direct-overlapped") => Io::DirectOverlapped,
         _ => Io::One,
     }
 }
 
+/// What an unbuffered read must align its buffer, offset and length to: a
+/// multiple of the sector size of every volume we can meet (512 as well as
+/// 4096), so one number covers them all.
+const ALIGN: usize = 4096;
+
+/// Bytes of aligned scratch a worker keeps between reads; a longer window
+/// gets its own buffer, freed when the read returns.
+const ALIGNED_MAX: usize = 8 << 20;
+
+thread_local! {
+    /// The aligned buffer this thread reads unbuffered windows through.
+    static ALIGNED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Io {
+    /// Reads through a handle opened for unbuffered reads: the file cache is
+    /// out of the way, so reads must be aligned ([`ALIGN`]).
+    fn unbuffered(self) -> bool {
+        matches!(self, Io::Direct | Io::DirectOverlapped)
+    }
+
+    /// Reads through a handle opened for overlapping reads.
+    fn overlapped(self) -> bool {
+        matches!(self, Io::Overlapped | Io::DirectOverlapped)
+    }
+
     fn chosen() -> Io {
         static CHOSEN: OnceLock<Io> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
@@ -347,13 +389,16 @@ impl File {
     fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
         let others = match io {
             Io::One => 0,
-            Io::Overlapped => 1,
             Io::Handles => MAX_WORKERS,
+            Io::Overlapped | Io::Direct | Io::DirectOverlapped => 1,
         };
+        let size = file.metadata().ok().map(|meta| meta.len());
         File {
             file,
             id,
             io,
+            size,
+            direct_ok: AtomicBool::new(true),
             others: (0..others).map(|_| OnceLock::new()).collect(),
         }
     }
@@ -361,8 +406,11 @@ impl File {
     /// Reads at `offset`, as [`FileExt::seek_read`], through the handle
     /// this thread reads this file through.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        match (self.io, self.other_handle()) {
-            (Io::Overlapped, Some(file)) => match done_event() {
+        if self.io.unbuffered() && self.direct_ok.load(Ordering::Relaxed) {
+            return self.read_aligned(out, offset);
+        }
+        match (self.io.overlapped(), self.other_handle()) {
+            (true, Some(file)) => match done_event() {
                 Some(done) => read_overlapped(file, done, out, offset),
                 // No event for this thread: the title's handle reads it.
                 None => self.file.seek_read(out, offset),
@@ -371,13 +419,70 @@ impl File {
         }
     }
 
+    /// Reads at `offset` unbuffered, in a window of whole sectors ([`ALIGN`])
+    /// around what was asked for, and keeps the part asked for. Nothing of
+    /// these reads reaches the file cache.
+    ///
+    /// The file's last, partly filled sector cannot be read unbuffered, and
+    /// a host that refuses one (a compressed file, say) is not asked again:
+    /// both go through the cache, as every other mode does.
+    fn read_aligned(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let (Some(file), Some(size)) = (self.other_handle(), self.size) else {
+            return self.file.seek_read(out, offset);
+        };
+        let done = if self.io == Io::DirectOverlapped {
+            match done_event() {
+                Some(done) => Some(done),
+                None => return self.file.seek_read(out, offset),
+            }
+        } else {
+            None
+        };
+        let end = offset.saturating_add(out.len() as u64).min(size);
+        if out.is_empty() || end <= offset {
+            return Ok(0);
+        }
+        let start = offset & !(ALIGN as u64 - 1);
+        let window_end = (end + ALIGN as u64 - 1) & !(ALIGN as u64 - 1);
+        if window_end > size {
+            return self.file.seek_read(out, offset);
+        }
+        let len = (window_end - start) as usize;
+        let lead = (offset - start) as usize;
+        let read: std::io::Result<usize> = with_aligned(len, |window| {
+            let got = match done {
+                Some(done) => read_overlapped(file, done, window, start),
+                None => file.seek_read(window, start),
+            }?;
+            if got <= lead {
+                return Ok(0);
+            }
+            let n = (got - lead).min(out.len());
+            out[..n].copy_from_slice(&window[lead..lead + n]);
+            Ok(n)
+        });
+        match read {
+            Ok(n) => Ok(n),
+            Err(error) => {
+                if self.direct_ok.swap(false, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        "dstorage: the host refused an unbuffered read; this file reads through \
+                         the cache from now on"
+                    );
+                }
+                self.file.seek_read(out, offset)
+            }
+        }
+    }
+
     /// The handle opened again for this thread (`Io::Handles`: a worker's
-    /// own; other threads have none) or for all (`Io::Overlapped`).
+    /// own; other threads have none) or for all of them.
     fn other_handle(&self) -> Option<&std::fs::File> {
         let slot = match self.io {
             Io::One => return None,
-            Io::Overlapped => self.others.first(),
             Io::Handles => this_worker().and_then(|i| self.others.get(i)),
+            Io::Overlapped | Io::Direct | Io::DirectOverlapped => self.others.first(),
         }?;
         slot.get_or_init(|| reopen(&self.file, read_flags(self.io)))
             .as_ref()
@@ -397,15 +502,21 @@ fn this_worker() -> Option<usize> {
 
 /// The flags a handle is opened again with for `io`: random access
 /// (`FILE_FLAG_RANDOM_ACCESS`), so the host does not read ahead of the
-/// scattered offsets the archives are read at, and overlapped reads for
-/// `Io::Overlapped`.
+/// scattered offsets the archives are read at; overlapping reads for the
+/// modes that ask for them; and no buffering for the modes that read around
+/// the file cache.
 fn read_flags(io: Io) -> u32 {
     const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-    match io {
-        Io::One | Io::Handles => FILE_FLAG_RANDOM_ACCESS,
-        Io::Overlapped => FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    let mut flags = FILE_FLAG_RANDOM_ACCESS;
+    if io.overlapped() {
+        flags |= FILE_FLAG_OVERLAPPED;
     }
+    if io.unbuffered() {
+        flags |= FILE_FLAG_NO_BUFFERING;
+    }
+    flags
 }
 
 /// Another handle to `file`, for reading; `None` if the host gives none
@@ -508,6 +619,31 @@ fn read_overlapped(
         Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
         _ => Err(error),
     }
+}
+
+/// Runs `f` on `len` bytes aligned to [`ALIGN`]: this thread's own buffer
+/// (kept between reads up to [`ALIGNED_MAX`]) or, for a longer window, one
+/// made for this read and freed after it.
+fn with_aligned<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if len + ALIGN > ALIGNED_MAX {
+        let mut buffer = vec![0u8; len + ALIGN];
+        return f(aligned(&mut buffer, len));
+    }
+    ALIGNED.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        if buffer.len() < len + ALIGN {
+            buffer.resize(len + ALIGN, 0);
+        }
+        f(aligned(&mut buffer, len))
+    })
+}
+
+/// The `len` bytes of `buffer` that start on its first [`ALIGN`] boundary.
+fn aligned(buffer: &mut [u8], len: usize) -> &mut [u8] {
+    let base = buffer.as_ptr() as usize;
+    let off = base.wrapping_neg() & (ALIGN - 1);
+    debug_assert!(off + len <= buffer.len(), "{off} + {len} over {}", buffer.len());
+    &mut buffer[off..off + len]
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1832,23 +1968,35 @@ mod queue_tests {
         assert_eq!(io_from(Some(" Handles ")), Io::Handles, "trimmed, any case");
         assert_eq!(io_from(Some("overlapped")), Io::Overlapped);
         assert_eq!(io_from(Some("OVERLAPPED")), Io::Overlapped);
+        assert_eq!(io_from(Some("direct")), Io::Direct);
+        assert_eq!(io_from(Some(" Direct ")), Io::Direct);
+        assert_eq!(io_from(Some("direct-overlapped")), Io::DirectOverlapped);
+        assert_eq!(io_from(Some("DIRECT-OVERLAPPED")), Io::DirectOverlapped);
         assert_eq!(io_from(Some("")), Io::One);
-        assert_eq!(io_from(Some("direct")), Io::One, "not a mode: one");
         assert_eq!(io_from(Some("handle")), Io::One);
+        assert_eq!(io_from(Some("unbuffered")), Io::One, "not a mode: one");
     }
 
     #[test]
     fn each_mode_opens_its_own_handles_with_its_flags() {
         const RANDOM: u32 = 0x1000_0000;
         const OVERLAPPED: u32 = 0x4000_0000;
+        const NO_BUFFERING: u32 = 0x2000_0000;
         assert_eq!(read_flags(Io::One), RANDOM);
         assert_eq!(read_flags(Io::Handles), RANDOM);
         assert_eq!(read_flags(Io::Overlapped), RANDOM | OVERLAPPED);
+        assert_eq!(read_flags(Io::Direct), RANDOM | NO_BUFFERING);
+        assert_eq!(
+            read_flags(Io::DirectOverlapped),
+            RANDOM | OVERLAPPED | NO_BUFFERING
+        );
         let path = std::env::temp_dir().join(format!("larp-io-slots-{}.bin", std::process::id()));
         std::fs::write(&path, [7u8; 64]).unwrap();
         let open = |io| File::with_io(std::fs::File::open(&path).unwrap(), None, io);
         assert_eq!(open(Io::One).others.len(), 0);
         assert_eq!(open(Io::Overlapped).others.len(), 1);
+        assert_eq!(open(Io::Direct).others.len(), 1);
+        assert_eq!(open(Io::DirectOverlapped).others.len(), 1);
         assert_eq!(open(Io::Handles).others.len(), MAX_WORKERS);
         // A thread that is no worker reads `handles` through the title's
         // handle, and `one` never opens another.
@@ -1871,7 +2019,13 @@ mod queue_tests {
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
         std::fs::write(&path, &data).unwrap();
-        for io in [Io::One, Io::Handles, Io::Overlapped] {
+        for io in [
+            Io::One,
+            Io::Handles,
+            Io::Overlapped,
+            Io::Direct,
+            Io::DirectOverlapped,
+        ] {
             let file =
                 std::sync::Arc::new(File::with_io(std::fs::File::open(&path).unwrap(), None, io));
             let threads: Vec<_> = (0..5usize)
@@ -1905,8 +2059,8 @@ mod queue_tests {
                 .filter(|s| s.get().is_some_and(Option::is_some));
             let expected = match io {
                 Io::One => 0,
-                Io::Overlapped => 1,
                 Io::Handles => 4,
+                Io::Overlapped | Io::Direct | Io::DirectOverlapped => 1,
             };
             assert_eq!(opened.count(), expected, "{io:?}");
         }
@@ -1922,7 +2076,13 @@ mod queue_tests {
         let path = std::env::temp_dir().join(format!("larp-io-eof-{}.bin", std::process::id()));
         let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
-        for io in [Io::One, Io::Handles, Io::Overlapped] {
+        for io in [
+            Io::One,
+            Io::Handles,
+            Io::Overlapped,
+            Io::Direct,
+            Io::DirectOverlapped,
+        ] {
             for exclusive in [false, true] {
                 let mut options = std::fs::OpenOptions::new();
                 options.read(true);
@@ -1955,6 +2115,120 @@ mod queue_tests {
             }
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    /// An unbuffered read gives the file's bytes from any offset and length,
+    /// on or off a sector, and the last partly filled sector still reads.
+    #[test]
+    fn unbuffered_reads_give_the_bytes_from_any_offset() {
+        let path = std::env::temp_dir().join(format!("larp-io-direct-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..(2 * ALIGN + 4_097) as u32)
+            .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::Direct, Io::DirectOverlapped] {
+            let file =
+                std::sync::Arc::new(File::with_io(std::fs::File::open(&path).unwrap(), None, io));
+            let (reader, data) = (file.clone(), data.clone());
+            std::thread::spawn(move || {
+                WORKER.with(|w| w.set(0));
+                for &at in &[0usize, 1, 511, 512, ALIGN - 1, ALIGN, ALIGN + 1] {
+                    for &len in &[1usize, 512, ALIGN, 2 * ALIGN] {
+                        let mut out = vec![0u8; len];
+                        let mut done = 0;
+                        while done < len {
+                            let n = reader.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                            assert!(n > 0, "{io:?} at {at} len {len}");
+                            done += n;
+                        }
+                        assert_eq!(out, data[at..at + len], "{io:?} at {at} len {len}");
+                    }
+                }
+                let size = data.len() as u64;
+                let mut out = [0u8; ALIGN];
+                // The last, partly filled sector comes through the cache.
+                assert_eq!(reader.read_at(&mut out, size - 1_000).unwrap(), 1_000, "{io:?}");
+                assert_eq!(out[..1_000], data[data.len() - 1_000..], "{io:?}");
+                assert_eq!(reader.read_at(&mut out, size).unwrap(), 0, "{io:?}");
+                assert_eq!(reader.read_at(&mut out, size + ALIGN as u64).unwrap(), 0, "{io:?}");
+            })
+            .join()
+            .unwrap();
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Reads `LARP_BENCH_FILE` through each mode, a fresh region of it per
+    /// mode so none of them reads what another one cached, and prints what
+    /// each costs. Nothing without that variable. `LARP_BENCH_AT` is the MiB
+    /// the first region starts at (default 24 GiB, past what this machine
+    /// keeps cached).
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_each_mode_on_a_large_file() {
+        let Ok(path) = std::env::var("LARP_BENCH_FILE") else {
+            return;
+        };
+        let size = std::fs::metadata(&path).unwrap().len();
+        const SPAN: u64 = 4 << 30;
+        let start = std::env::var("LARP_BENCH_AT")
+            .ok()
+            .and_then(|at| at.parse::<u64>().ok())
+            .map_or(24 << 30, |mib| mib << 20);
+        let mut region = start;
+        for io in [
+            Io::One,
+            Io::Handles,
+            Io::Overlapped,
+            Io::Direct,
+            Io::DirectOverlapped,
+        ] {
+            if region + SPAN > size {
+                break;
+            }
+            WORKER.with(|w| w.set(0));
+            let file = File::with_io(std::fs::File::open(&path).unwrap(), None, io);
+            let mut buffer = vec![0u8; 4 << 20];
+            let cpu = thread_seconds();
+            let start = std::time::Instant::now();
+            let mut at = region;
+            while at < region + SPAN {
+                let len = buffer.len() as u64;
+                let mut got = 0usize;
+                while (got as u64) < len {
+                    let n = file
+                        .read_at(&mut buffer[got..len as usize], at + got as u64)
+                        .unwrap();
+                    assert!(n > 0, "{io:?}");
+                    got += n;
+                }
+                at += len;
+            }
+            let seconds = start.elapsed().as_secs_f64();
+            let cpu = thread_seconds() - cpu;
+            println!(
+                "{io:?}: {:.0} MB/s, {:.1}% of one core ({:.3} s cpu / {:.3} s)",
+                SPAN as f64 / 1e6 / seconds,
+                cpu / seconds * 100.0,
+                cpu,
+                seconds
+            );
+            region += SPAN;
+        }
+    }
+
+    /// This thread's CPU time so far, in seconds.
+    fn thread_seconds() -> f64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut times = [FILETIME::default(); 4];
+        let [create, exit, kernel, user] = &mut times;
+        // SAFETY: the pseudo handle of this thread and four FILETIMEs.
+        unsafe { GetThreadTimes(GetCurrentThread(), create, exit, kernel, user) };
+        let ticks = |time: &FILETIME| {
+            ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) as f64
+        };
+        (ticks(kernel) + ticks(user)) * 1e-7
     }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
