@@ -4054,24 +4054,37 @@ impl State {
 
     fn heap_buffers_inner(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let lap = std::time::Instant::now();
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
             && self.heap_tables[0].1 == self.heaps
             && self.heap_tables[0].2 != 0
         {
+            crate::prof::prelude(lap.elapsed());
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let found = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.strides_gpu()?;
+            .find(|h| !h.samplers());
+        let Some(heap) = found else {
+            crate::prof::prelude(lap.elapsed());
+            return None;
+        };
+        let Some(host) = heap.host() else {
+            crate::prof::prelude(lap.elapsed());
+            return None;
+        };
+        let Some(gpu) = host.strides_gpu() else {
+            crate::prof::prelude(lap.elapsed());
+            return None;
+        };
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
+            crate::prof::prelude(lap.elapsed());
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
@@ -4083,8 +4096,10 @@ impl State {
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
+            crate::prof::prelude(lap.elapsed());
             return Some(gpu);
         }
+        crate::prof::prelude(lap.elapsed());
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
@@ -4312,6 +4327,7 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::prof::sweep(started.elapsed());
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

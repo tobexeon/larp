@@ -11,6 +11,10 @@ static HEAP_NS: AtomicU64 = AtomicU64::new(0);
 static HEAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static SHIFTS_NS: AtomicU64 = AtomicU64::new(0);
 static SHIFTS_CALLS: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_NS: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SWEEP_NS: AtomicU64 = AtomicU64::new(0);
+static SWEEP_CALLS: AtomicU64 = AtomicU64::new(0);
 static FEED_NS: AtomicU64 = AtomicU64::new(0);
 static FEED_CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -36,6 +40,19 @@ pub(crate) fn shifts<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// What one heap pass took before its once-a-frame gate: the per-list part
+/// (the heap of the list, its table, the keep and the first use).
+pub(crate) fn prelude(took: std::time::Duration) {
+    PRELUDE_NS.fetch_add(took.as_nanos() as u64, Relaxed);
+    PRELUDE_CALLS.fetch_add(1, Relaxed);
+}
+
+/// What the once-a-frame sweep itself took.
+pub(crate) fn sweep(took: std::time::Duration) {
+    SWEEP_NS.fetch_add(took.as_nanos() as u64, Relaxed);
+    SWEEP_CALLS.fetch_add(1, Relaxed);
+}
+
 /// Times `f` as a feed send and adds what it took.
 pub(crate) fn feed<T>(f: impl FnOnce() -> T) -> T {
     let at = now();
@@ -50,6 +67,8 @@ pub(crate) fn line(frames: u64) {
     let (heap_ns, heap_n) = (HEAP_NS.swap(0, Relaxed), HEAP_CALLS.swap(0, Relaxed));
     let (shifts_ns, shifts_n) = (SHIFTS_NS.swap(0, Relaxed), SHIFTS_CALLS.swap(0, Relaxed));
     let (feed_ns, feed_n) = (FEED_NS.swap(0, Relaxed), FEED_CALLS.swap(0, Relaxed));
+    let (prelude_ns, prelude_n) = (PRELUDE_NS.swap(0, Relaxed), PRELUDE_CALLS.swap(0, Relaxed));
+    let (sweep_ns, sweep_n) = (SWEEP_NS.swap(0, Relaxed), SWEEP_CALLS.swap(0, Relaxed));
     if (heap_ns == 0 && feed_ns == 0) || frames == 0 {
         return;
     }
@@ -64,6 +83,12 @@ pub(crate) fn line(frames: u64) {
         shifts_ms_per_frame = format_args!("{:.2}", per_frame(shifts_ns)),
         shifts_ms_per_call = format_args!("{:.3}", per_call(shifts_ns, shifts_n)),
         shifts_calls = shifts_n,
+        prelude_ms_per_frame = format_args!("{:.2}", per_frame(prelude_ns)),
+        prelude_ms_per_call = format_args!("{:.3}", per_call(prelude_ns, prelude_n)),
+        prelude_calls = prelude_n,
+        sweep_ms_per_frame = format_args!("{:.2}", per_frame(sweep_ns)),
+        sweep_ms_per_pass = format_args!("{:.2}", per_call(sweep_ns, sweep_n)),
+        sweep_passes = sweep_n,
         feed_calls = feed_n,
         "layer: the heap pass and the feed's takes, per frame"
     );
