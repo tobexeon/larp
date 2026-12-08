@@ -3325,6 +3325,7 @@ mod spec_guard_tests {
     }
 }
 
+#[cfg(test)]
 mod spare_state_tests {
     use super::*;
 
