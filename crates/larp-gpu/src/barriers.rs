@@ -1633,6 +1633,7 @@ mod coalesce_tests {
         assert_eq!(read.kept, vec![a, b]);
     }
 
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
         let specific = Global {
