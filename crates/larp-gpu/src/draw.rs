@@ -1086,6 +1086,7 @@ impl Reads<'_> {
 struct SlotTable {
     table: u64,
     described: Described,
+    used: bool,
     built: Box<Built>,
     /// Pointer-swapped with `built` (8 B swap instead of moving `Built`).
     #[allow(clippy::vec_box)]
@@ -2849,6 +2850,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.used = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
@@ -6490,7 +6492,8 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
+                    debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
