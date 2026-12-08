@@ -15050,6 +15050,10 @@ static EXCLUSIVE_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// How many switch attempts failed. Three failures hand the mode back.
 static EXCLUSIVE_FAILS: AtomicU32 = AtomicU32::new(0);
 
+/// When the window last became foreground again. Re-entering exclusive is
+/// held back through the Alt+Tab animation and DWM's release of the output.
+static FOCUS_REGAINED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 enum FsStep {
     /// Nothing to do this frame.
     Idle,
@@ -15068,7 +15072,12 @@ fn fullscreen_step(
     foreground: bool,
     iconic: bool,
 ) -> FsStep {
-    let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
+    // The user's wish (startup mode, Alt+Enter, three-failure fuse) and the
+    // state safe to hold differ: an Alt+Tab leaves the window neither
+    // foreground nor non-iconic, and a display held exclusively then
+    // freezes on Windows 11 flip-model.
+    let user_want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
+    let want = user_want && foreground && !iconic;
 
     // First, what did the window thread answer?
     match FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -15112,8 +15121,15 @@ fn fullscreen_step(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
-    if want && (iconic || cooling) {
+    if want && (iconic || cooling || OCCLUDED.load(Ordering::Relaxed)) {
         return FsStep::Idle;
+    }
+    if want && !observed {
+        if let Some(at) = *FOCUS_REGAINED_AT.lock().unwrap_or_else(|e| e.into_inner()) {
+            if at.elapsed() < std::time::Duration::from_millis(200) {
+                return FsStep::Wait;
+            }
+        }
     }
 
     // Nothing of ours may hold a back buffer across the move.
@@ -15318,6 +15334,14 @@ struct Presenter {
     /// Whether the swap chain is in DXGI's own full-screen state now
     /// ([`EXCLUSIVE_WANTED`]), as last seen by [`Host::present`].
     fullscreen: bool,
+    /// Last foreground state and focus-reentry time ([`Host::present`]):
+    /// a focus change is logged once, and re-entering exclusive waits out
+    /// the Alt+Tab animation before touching the output again.
+    prev_foreground: bool,
+    focus_changed_at: std::time::Instant,
+    /// How long this presenter has been handing frames back for a full-screen
+    /// request. A request is bounded; a run of them is bounded too.
+    fs_wait_since: Option<std::time::Instant>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17836,11 +17860,33 @@ impl Host {
         {
             let mut actual = windows::core::BOOL(0);
             // SAFETY: our swap chain; the call writes the flag.
-            let observed = unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) }
-                .ok()
-                .map(|()| actual.as_bool());
+            let observed = match unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) } {
+                Ok(()) => Some(actual.as_bool()),
+                Err(e) => {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(error = %e, "swap chain: GetFullscreenState failed");
+                    }
+                    None
+                }
+            };
             let foreground = unsafe { GetForegroundWindow() } == p.hwnd;
             let iconic = unsafe { IsIconic(p.hwnd) }.as_bool();
+            if foreground != p.prev_foreground {
+                tracing::info!(
+                    foreground, iconic, ?observed, fullscreen = p.fullscreen,
+                    "swap chain: focus changed"
+                );
+                p.prev_foreground = foreground;
+                p.focus_changed_at = std::time::Instant::now();
+                if foreground {
+                    *FOCUS_REGAINED_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now());
+                    // A regained focus clears the cooldown: the previous
+                    // refusal, if any, belonged to the lost-focus window.
+                    *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
             match fullscreen_step(p.hwnd, &p.swap_chain, observed, foreground, iconic) {
                 FsStep::Idle => {
                     if observed.is_some_and(|a| a != p.fullscreen) {
@@ -17851,12 +17897,26 @@ impl Host {
                     }
                 }
                 FsStep::Wait => {
-                    // Release the presenter lock before yielding the thread,
-                    // otherwise the window thread still cannot run.
-                    drop(presenter);
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                    return None;
+                    let since = p.fs_wait_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() > std::time::Duration::from_secs(4) {
+                        // No run of waits may take the Present away for good.
+                        *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if let Some(job) = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            drop(job);
+                        }
+                        EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                        EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                        p.fs_wait_since = None;
+                        tracing::error!(frame, "full screen: waited too long; giving the Present back");
+                    } else {
+                        // Release the presenter lock before yielding the
+                        // thread, otherwise the window thread cannot run.
+                        drop(presenter);
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        return None;
+                    }
                 }
+                _ => p.fs_wait_since = None,
                 FsStep::Changed { ok, want } => {
                     if ok {
                         EXCLUSIVE_FAILS.store(0, Ordering::Relaxed);
@@ -17865,27 +17925,37 @@ impl Host {
                         moved = true;
                         tracing::info!(fullscreen = want, frame, "swap chain: DXGI's own full-screen state changed");
                     } else {
-                        *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-                        let fails = EXCLUSIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
-                        let give_up = fails >= 3;
-                        if give_up {
-                            tracing::warn!(
-                                fullscreen = want, frame, fails, foreground,
-                                "swap chain: full-screen state not changed; giving up, staying borderless"
-                            );
-                            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-                            EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                        // Leaving full screen because Alt+Tab took the focus
+                        // is not a failure: never push the window back over
+                        // the desktop, and never spend a retry on it.
+                        if want {
+                            *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                            let fails = EXCLUSIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                            let give_up = fails >= 3;
+                            if give_up {
+                                tracing::warn!(
+                                    fullscreen = want, frame, fails, foreground,
+                                    "swap chain: full-screen state not changed; giving up, staying borderless"
+                                );
+                                EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                                EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+                            } else {
+                                tracing::warn!(
+                                    fullscreen = want, frame, fails, foreground,
+                                    "swap chain: full-screen state not changed; falling back to borderless and trying again"
+                                );
+                                let _ = unsafe {
+                                    PostMessageW(Some(p.hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0))
+                                };
+                            }
                         } else {
-                            tracing::warn!(
-                                fullscreen = want, frame, fails, foreground,
-                                "swap chain: full-screen state not changed; falling back to borderless and trying again"
+                            tracing::info!(
+                                frame, foreground, iconic,
+                                "swap chain: left DXGI's full-screen state for the focus change"
                             );
                         }
                         p.fullscreen = false;
                         moved = true;
-                        let _ = unsafe {
-                            PostMessageW(Some(p.hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0))
-                        };
                     }
                 }
             }
@@ -18263,6 +18333,9 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 fullscreen: false,
+                prev_foreground: false,
+                focus_changed_at: std::time::Instant::now(),
+                fs_wait_since: None,
             })
         }
     }
@@ -18359,8 +18432,14 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
+static OCCLUDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
+    // DXGI_STATUS_OCCLUDED (0x087A0001) is not an error: the window is
+    // covered while the user Alt+Tabs. Remember it so a full-screen switch
+    // is not started from under the desktop; clear it on the first S_OK.
+    OCCLUDED.store(result.0 == 0x087A0001, Ordering::Relaxed);
     if result.0 == 0 {
         return;
     }
