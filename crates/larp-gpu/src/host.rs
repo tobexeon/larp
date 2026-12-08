@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -15036,11 +15036,82 @@ unsafe impl Send for FullscreenJob {}
 enum FsAnswer {
     Pending { seq: u64, deadline: std::time::Instant, want: bool },
     Finished { seq: u64, want: bool, ok: bool },
+    /// The fuse gave up on `seq` while the window thread was inside
+    /// `SetFullscreenState` for it: nothing reads the swap chain (nor posts
+    /// another request) until that call returns and writes `Finished`.
+    InFlight { seq: u64 },
 }
 
 static FS_JOB: Mutex<Option<FullscreenJob>> = Mutex::new(None);
 static FS_ANSWER: Mutex<Option<FsAnswer>> = Mutex::new(None);
 static FS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// How long a full-screen request may keep the Present away before it is
+/// given up on: past any mode change that works, and short enough that one
+/// that never returns shows in the log as the stall it is.
+const FS_WAIT_FUSE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Whether the window thread has a full-screen request outstanding. The swap
+/// chain must not be read while it is inside `SetFullscreenState` on it: a
+/// swap chain is not thread safe, and DXGI holds it until the mode change
+/// returns.
+fn fullscreen_pending() -> bool {
+    matches!(
+        *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(FsAnswer::Pending { .. })
+    )
+}
+
+/// Whether a request the fuse gave up on is still inside the driver: neither
+/// its full-screen state is queried nor a new request posted until the window
+/// thread comes back.
+fn fullscreen_in_flight() -> Option<u64> {
+    match *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(FsAnswer::InFlight { seq }) => Some(seq),
+        _ => None,
+    }
+}
+
+/// Gives the Present back after a full-screen request held it too long: the
+/// full screen is no longer wanted, and if the window thread had already
+/// taken the job it is still inside `SetFullscreenState` on the swap chain,
+/// which [`FsAnswer::InFlight`] keeps everything else away from until it
+/// returns.
+///
+/// The window thread writes its answer under the same lock, so either this
+/// frame sees the request it gives up on still pending, or the answer: it
+/// never marks in flight a request that has already returned.
+fn trip_fullscreen_fuse(p: &mut Presenter, frame: u64) {
+    let mut took_it = false;
+    let mut seq = 0;
+    {
+        let mut slot = FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(FsAnswer::Pending { seq: pending, .. }) = *slot {
+            seq = pending;
+            // A job still in its slot means the window thread never entered
+            // the driver with it; one already taken means it is inside now.
+            took_it = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take().is_none();
+            *slot = took_it.then_some(FsAnswer::InFlight { seq });
+        }
+    }
+    if seq == 0 {
+        // It answered while this frame was on its way here: nothing to give up.
+        p.fs_wait_since = None;
+        return;
+    }
+    EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+    EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
+    p.fs_wait_since = None;
+    if took_it {
+        tracing::error!(
+            frame,
+            seq,
+            "full screen: waited too long and the window thread is still inside SetFullscreenState; the swap chain is left alone until it returns"
+        );
+    } else {
+        tracing::error!(frame, seq, "full screen: waited too long; giving the Present back");
+    }
+}
 
 /// When the last full-screen request failed or timed out. A failure is not
 /// retried every frame: a window taken in and out of full screen each frame
@@ -15079,8 +15150,18 @@ fn fullscreen_step(
     let user_want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
     let want = user_want && foreground && !iconic;
 
-    // First, what did the window thread answer?
-    match FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    // First, what did the window thread answer? A request the fuse already
+    // gave up on stays in its slot: the caller does not come here while one
+    // is in flight.
+    let answer = {
+        let mut slot = FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, Some(FsAnswer::InFlight { .. })) {
+            None
+        } else {
+            slot.take()
+        }
+    };
+    match answer {
         Some(FsAnswer::Finished { seq, want: answered, ok }) => {
             tracing::info!(seq, want = answered, ok, "full screen: the window thread answered");
             return FsStep::Changed { ok, want: answered };
@@ -15110,6 +15191,11 @@ fn fullscreen_step(
             tracing::error!(seq, want = pending, "full screen: the window thread is still inside SetFullscreenState");
             return FsStep::Changed { ok: false, want: pending };
         }
+        // A request still inside the driver: left where it is, and no state
+        // read or request posted. (The caller stops before this.)
+        Some(FsAnswer::InFlight { seq }) => {
+            *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FsAnswer::InFlight { seq });
+        }
         None => {}
     }
 
@@ -15127,7 +15213,10 @@ fn fullscreen_step(
     if want && !observed {
         if let Some(at) = *FOCUS_REGAINED_AT.lock().unwrap_or_else(|e| e.into_inner()) {
             if at.elapsed() < std::time::Duration::from_millis(200) {
-                return FsStep::Wait;
+                // Through Alt+Tab's animation and DWM's release of the output:
+                // the move waits, the presents do not. (Waiting here took the
+                // Present away for 200 ms on every regained focus.)
+                return FsStep::Idle;
             }
         }
     }
@@ -17854,10 +17943,39 @@ impl Host {
         // loses focus (Alt+Tab) or the output changes, and the next present
         // then puts it back where it is still wanted.
         let mut moved = false;
+        // The window thread's answer is pending: it is inside
+        // `SetFullscreenState` on this very swap chain. Reading the state now
+        // is what froze a present for good (4K output on a 1440p panel,
+        // 2026-12-08): hand the frame back instead, and let the fuse below end
+        // a wait that never does.
+        if fullscreen_pending() {
+            let since = p.fs_wait_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() <= FS_WAIT_FUSE {
+                drop(presenter);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                return None;
+            }
+            // The window thread never came back: give the Present back, as the
+            // Wait arm does, and stop wanting the full screen.
+            trip_fullscreen_fuse(p, frame);
+        }
         // The DXGI full-screen move is a cross-frame state machine: posting
         // the request ends this frame so the window thread can pump it, and
         // the answer is consumed on a later frame. Nothing here waits.
-        {
+        //
+        // While the window thread is inside `SetFullscreenState` on this swap
+        // chain (a fuse tripped after it had taken the job), nothing of the
+        // chain is read — neither its full-screen state nor a new request
+        // posted — though presents go on.
+        if let Some(seq) = fullscreen_in_flight() {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    seq,
+                    "full screen: the window thread is still inside SetFullscreenState; the swap chain is left alone until it returns"
+                );
+            }
+        } else {
             let mut actual = windows::core::BOOL(0);
             // SAFETY: our swap chain; the call writes the flag.
             let observed = match unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) } {
@@ -17889,6 +18007,7 @@ impl Host {
             }
             match fullscreen_step(p.hwnd, &p.swap_chain, observed, foreground, iconic) {
                 FsStep::Idle => {
+                    p.fs_wait_since = None;
                     if observed.is_some_and(|a| a != p.fullscreen) {
                         // DXGI changed the state itself (Alt+Tab, output
                         // change): the buffers must be made again.
@@ -17898,16 +18017,9 @@ impl Host {
                 }
                 FsStep::Wait => {
                     let since = p.fs_wait_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() > std::time::Duration::from_secs(4) {
+                    if since.elapsed() > FS_WAIT_FUSE {
                         // No run of waits may take the Present away for good.
-                        *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        if let Some(job) = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                            drop(job);
-                        }
-                        EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-                        EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
-                        p.fs_wait_since = None;
-                        tracing::error!(frame, "full screen: waited too long; giving the Present back");
+                        trip_fullscreen_fuse(p, frame);
                     } else {
                         // Release the presenter lock before yielding the
                         // thread, otherwise the window thread cannot run.
@@ -17916,8 +18028,8 @@ impl Host {
                         return None;
                     }
                 }
-                _ => p.fs_wait_since = None,
                 FsStep::Changed { ok, want } => {
+                    p.fs_wait_since = None;
                     if ok {
                         EXCLUSIVE_FAILS.store(0, Ordering::Relaxed);
                         *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -18222,7 +18334,24 @@ impl Host {
             // needs the same: a present there with `ALLOW_TEARING` is refused
             // (`DXGI_ERROR_INVALID_CALL`).
             let mode = sync_mode();
-            let exclusive = matches!(display_mode.as_str(), "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen");
+            // DXGI's own full-screen state needs a buffer size the screen has
+            // a mode for. One larger than the monitor has none: the switch
+            // would either be refused or set a mode the panel cannot take,
+            // and it is what froze a present for good in the logs of
+            // 2026-12-08 (4K output on a 1440p panel). Such a swap chain keeps
+            // the borderless window, which is scaled to fit the screen.
+            let exclusive_asked = matches!(
+                display_mode.as_str(),
+                "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen"
+            );
+            let exclusive = exclusive_asked && !oversized;
+            if exclusive_asked && oversized {
+                tracing::warn!(
+                    width,
+                    height,
+                    "display mode: exclusive full screen needs the screen's own size, and this output is larger than the monitor; the window keeps full screen instead"
+                );
+            }
             let synced = exclusive || matches!(mode, Some("on" | "gsync" | "vrr"));
             let adaptive = matches!(mode, Some("adaptive"));
             TEARING.store(
@@ -18285,31 +18414,34 @@ impl Host {
             // present, since a swap chain is not thread safe.
             EXCLUSIVE_MODE.store(exclusive, Ordering::Relaxed);
             EXCLUSIVE_WANTED.store(exclusive, Ordering::Relaxed);
-            match display_mode.as_str() {
-                "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen" => {
-                    // No borderless post here: a `SetWindowPos` on the window
-                    // thread and the first `SetFullscreenState` on the title
-                    // thread used to send messages at each other and hang
-                    // frame 1. DXGI owns the window's size in this mode; a
-                    // failed switch falls back to borderless below.
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: DXGI's own full-screen state, set at the first present"
-                    );
-                }
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+            let borderless = matches!(
+                display_mode.as_str(),
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen"
+            );
+            if exclusive {
+                // No borderless post here: a `SetWindowPos` on the window
+                // thread and the first `SetFullscreenState` on the title
+                // thread used to send messages at each other and hang
+                // frame 1. DXGI owns the window's size in this mode; a
+                // failed switch falls back to borderless below.
+                tracing::info!(
+                    mode = %display_mode,
+                    "display mode: DXGI's own full-screen state, set at the first present"
+                );
+            } else if borderless || exclusive_asked {
+                // Asked for it, or asked for DXGI's full screen with an output
+                // larger than the screen, which has no mode for it: the window
+                // goes full screen instead.
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    mode = %display_mode,
+                    "display mode: borderless fullscreen queued on window thread"
+                );
             }
             let copy = self.new_list()?;
             copy.close();
@@ -19323,6 +19455,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             // buffer is held (the title thread drained before posting).
             let result = unsafe { swap_chain.SetFullscreenState(want, None) };
             tracing::info!(seq, want, error = ?result.as_ref().err(), "full screen: the window thread made the change");
+            // Back from the driver: the swap chain may be read again, even by
+            // frames whose fuse had given up on this request. Writing the
+            // answer under its lock is what lifts [`FsAnswer::InFlight`].
             *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FsAnswer::Finished {
                 seq,
                 want,
