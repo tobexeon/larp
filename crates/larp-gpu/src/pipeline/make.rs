@@ -642,6 +642,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // `LARP_PIPE_SKIP=colour`: a draw that writes colour alone and whose
+        // pipeline is not lasting is skipped for this frame rather than waited
+        // for; the pipeline keeps being made, so the next one with it draws.
+        // Lasting ones (a pixel program that bakes into a target kept across
+        // frames) are never skipped: half of their result would stay.
+        if skip_colour_only()
+            && !p.lasting()
+            && p.graphics.as_ref().is_some_and(|g| g.colour_only())
+        {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                tracing::info!(key = %p.key, "pipelines: a colour-only draw skipped while its pipeline is made (LARP_PIPE_SKIP)");
+            }
+            return None;
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -733,6 +749,21 @@ fn quad_variant_waits() -> bool {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+
+/// `LARP_PIPE_SKIP=colour` (`wide` reads as it too, for now): a colour-only
+/// draw is skipped while its pipeline is made instead of waiting for it.
+fn skip_colour_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIPE_SKIP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "colour" | "color" | "wide"));
+        if on {
+            tracing::info!("pipelines: colour-only draws are skipped while their pipeline is made (LARP_PIPE_SKIP)");
+        }
+        on
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for

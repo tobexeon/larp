@@ -46,6 +46,16 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+impl GraphicsState {
+    /// Writes colour and nothing else: no depth or stencil target, so skipping
+    /// one of its draws for a frame cannot leave a depth buffer that later
+    /// passes read half written.
+    pub(crate) fn colour_only(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+        self.depth_format == DXGI_FORMAT_UNKNOWN && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
