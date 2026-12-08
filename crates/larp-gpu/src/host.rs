@@ -14978,10 +14978,19 @@ fn buffers() -> u32 {
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
-/// screen when it is made, which a screen of variable refresh follows
-/// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
+/// screen as soon as it is made, which is a tear when the screen is midway
+/// through a refresh. A screen of variable refresh does **not** follow it:
+/// NVIDIA's driver turns G-SYNC off for a swap chain that presents with
+/// tearing allowed, and the screen keeps its fixed refresh. Set where the
+/// swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether presents are timed at interval 1, the display holding each until
+/// its own next refresh ([`sync_mode`]). That is the present a screen of
+/// variable refresh paces itself to: the refresh comes when the frame is
+/// ready, so G-SYNC and FreeSync run the screen at the frame rate instead of
+/// at a fixed one. Set where the swap chain is made, with [`TEARING`].
+static SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
@@ -15093,6 +15102,38 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// The interval every present is made at, 0 or 1 (`LARP_VSYNC`, [`sync_mode`]).
+/// 0 asks for the frame to go to the screen as it is made; 1 asks the display
+/// to hold it until its own next refresh, which is what a screen of variable
+/// refresh follows. The two swap chain calls that present (ours and frame
+/// generation's pacer) both name it, since one swap chain cannot be presented
+/// at two intervals.
+pub(crate) fn present_interval() -> u32 {
+    u32::from(SYNCED.load(Ordering::Relaxed))
+}
+
+/// How presents are timed, from `LARP_VSYNC` (read once, where the swap chain
+/// is made: a swap chain's flags are fixed at its making and every resize
+/// names them again):
+///
+/// - `off`, unset or an off word: interval 0 with `ALLOW_TEARING` where the
+///   system has it. Each frame goes to the screen as it is made, tearing when
+///   the screen is midway through a refresh. A screen of variable refresh is
+///   bypassed: the driver keeps its fixed refresh.
+/// - `on`, `gsync` or `vrr`: interval 1 and no tearing flag. The display holds
+///   each present until its own next refresh, so G-SYNC or FreeSync run the
+///   screen at the frame rate (down to the panel's floor, where the driver
+///   doubles frames). This is the present to use with a variable-refresh
+///   screen; keep the frame-rate cap a few frames under the panel's top.
+/// - `adaptive`: interval 0 with no tearing flag: no waiting, and the
+///   system's composition decides when the frame is shown.
+///
+/// `LARP_NO_TEARING=1` keeps its old meaning for the first of these: interval
+/// 0 without the tearing flag.
+fn sync_mode() -> Option<&'static str> {
+    larp_core::switch::word("LARP_VSYNC", &["off", "on", "gsync", "vrr", "adaptive"])
 }
 
 struct Presenter {
@@ -17770,7 +17811,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(p.swap_chain.Present(present_interval(), present_flags()));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17854,10 +17895,17 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
+            // How presents are timed (`LARP_VSYNC`, [`sync_mode`]): at
+            // interval 1 for a variable-refresh screen, whose driver turns
+            // G-SYNC off for a swap chain that presents with tearing allowed.
+            let mode = sync_mode();
+            let synced = matches!(mode, Some("on" | "gsync" | "vrr"));
+            let adaptive = matches!(mode, Some("adaptive"));
             TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                !synced && !adaptive && !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
+            SYNCED.store(synced, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17936,6 +17984,8 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                interval = present_interval(),
+                vsync = mode.unwrap_or("off"),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
