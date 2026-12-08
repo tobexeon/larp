@@ -2137,14 +2137,18 @@ fn hide_cursor_on_this_thread(hwnd: usize) {
 fn show_cursor_on_this_thread() {
     if THREAD_HIDDEN_BY_HWND.with(|cell| cell.replace(0)) != 0 {
         os_show_cursor();
-    }
-}
+    }}
 
 #[cfg(windows)]
 fn reconcile_thread_cursor() {
     let hidden_for = thread_hidden_by_hwnd();
     if hidden_for != 0 && !owns_capture(hidden_for) {
         show_cursor_on_this_thread();
+    }
+    if mnk_enabled() {
+        // A mouse drives again: give its pointer back.
+        show_cursor_after_pad();
+        drop_pad_cursor_timer();
     }
 }
 
@@ -2535,10 +2539,104 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// The window the pad's cursor timer runs on (0: none), and its id. The timer
+/// is what makes the hiding independent of other messages: a borderless
+/// window with a pad in hand may see none for a long time, and a title's wait
+/// cursor would sit there through it.
+#[cfg(windows)]
+static PAD_CURSOR_TIMER_HWND: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+const PAD_CURSOR_TIMER: usize = 0x4C50;
+
+#[cfg(windows)]
+fn ensure_pad_cursor_timer(hwnd: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+    if hwnd == 0 || PAD_CURSOR_TIMER_HWND.load(Ordering::Acquire) == hwnd {
+        return;
+    }
+    // SAFETY: a timer for the window whose messages this thread handles.
+    unsafe {
+        SetTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER, 250, None);
+    }
+    PAD_CURSOR_TIMER_HWND.store(hwnd, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn drop_pad_cursor_timer() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+    let hwnd = PAD_CURSOR_TIMER_HWND.swap(0, Ordering::AcqRel);
+    if hwnd != 0 {
+        // SAFETY: the timer set on this window.
+        unsafe {
+            KillTimer(hwnd as *mut std::ffi::c_void, PAD_CURSOR_TIMER);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
+/// Whether the pad's cursor is hidden at all (`LARP_HIDE_PAD_CURSOR=0`, `off`,
+/// `false`, `no`: no).
+#[cfg(windows)]
+fn hiding_pad_cursor() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        !std::env::var("LARP_HIDE_PAD_CURSOR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// How many times this thread's display counter was lowered for the pad's
+/// cursor, to raise it back as often.
+#[cfg(windows)]
+static PAD_CURSOR_HIDES: AtomicUsize = AtomicUsize::new(0);
+
+/// Hides the pointer on the window's thread while a pad drives the game,
+/// whatever cursor the title set.
+///
+/// `WM_SETCURSOR` alone is not enough: a title that calls
+/// `SetCursor(IDC_WAIT)` while it streams or opens the map sets it with no
+/// such message following, and the spinner then stays up until something
+/// replaces it — which, with no mouse messages, is nothing. `ShowCursor`
+/// lowers this thread's display counter instead, which no cursor image
+/// survives, and `GetCursorInfo` reads the truth back on each message, so a
+/// title that shows the pointer again is hidden again.
+#[cfg(windows)]
+fn hide_cursor_for_pad() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CURSORINFO, CURSOR_SHOWING, GetCursorInfo, ShowCursor, SetCursor};
+    if !hiding_pad_cursor() {
+        return;
+    }
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query and this thread's own display counter.
+    unsafe {
+        if GetCursorInfo(&mut info) == 0 || info.flags & CURSOR_SHOWING == 0 {
+            return;
+        }
+        ShowCursor(0);
+        SetCursor(std::ptr::null_mut());
+    }
+    PAD_CURSOR_HIDES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Raises the display counter back for every lowering [`hide_cursor_for_pad`]
+/// did (nothing when there was none), for when a mouse takes over again.
+#[cfg(windows)]
+fn show_cursor_after_pad() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    let lowered = PAD_CURSOR_HIDES.swap(0, Ordering::Relaxed);
+    for _ in 0..lowered {
+        // SAFETY: this thread's display counter, lowered as often.
+        unsafe { ShowCursor(1) };
+    }
 }
 
 #[cfg(windows)]
@@ -2565,6 +2663,13 @@ pub fn handle_window_message(
             set_capture(hwnd, false);
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+        // A pad drives: no pointer, whatever cursor the title set last.
+        // The timer keeps this up while nothing else reaches the window.
+        ensure_pad_cursor_timer(target);
+        hide_cursor_for_pad();
+        if message == wm::WM_TIMER && wparam == PAD_CURSOR_TIMER {
+            return true;
+        }
         if should_hide_pad_cursor(message, lparam, foreground) {
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
