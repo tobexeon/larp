@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -672,8 +672,10 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; offload D3D12 Release() to
+        // `larp-reaper` so dropping large streamed textures does not stall the
+        // submitting or title threads.
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 
@@ -1415,7 +1417,10 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| {
+            q.uploads.push(Pending { late: late.clone(), frame });
+            QUEUE_HAS_WORK.store(true, Release);
+        });
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -1439,7 +1444,10 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
-    with_queue(|q| q.mirrors.push(handle));
+    with_queue(|q| {
+        q.mirrors.push(handle);
+        QUEUE_HAS_WORK.store(true, Release);
+    });
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2364,7 +2372,10 @@ pub(crate) fn slot_freed(handle: u64) {
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
-            with_queue(|q| q.unbind.push((handle, hosted.clone())));
+            with_queue(|q| {
+                q.unbind.push((handle, hosted.clone()));
+                QUEUE_HAS_WORK.store(true, Release);
+            });
         }
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
@@ -2689,6 +2700,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
+                    QUEUE_HAS_WORK.store(true, Release);
                 }
             });
         });
@@ -3329,7 +3341,10 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
+                OBJECTS_HAS_WORK.store(true, Release);
+            });
             fed.push((resource, host));
         }
     });
@@ -3559,12 +3574,21 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+static QUEUE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+static OBJECTS_HAS_WORK: AtomicBool = AtomicBool::new(false);
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    if !OBJECTS_HAS_WORK.load(Acquire) {
+        return Vec::new();
+    }
+    with_queue(|q| {
+        OBJECTS_HAS_WORK.store(false, Release);
+        std::mem::take(&mut q.objects)
+    })
 }
 
 /// An upload a drain records.
@@ -3628,6 +3652,9 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
+    if !QUEUE_HAS_WORK.load(Acquire) {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
@@ -3646,9 +3673,11 @@ pub(crate) fn take() -> Option<Drained> {
                 return None;
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                QUEUE_HAS_WORK.store(false, Release);
                 return Some(None);
             }
             q.bytes = 0;
+            QUEUE_HAS_WORK.store(false, Release);
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
