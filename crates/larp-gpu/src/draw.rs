@@ -4003,6 +4003,10 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        crate::prof::shifts(|| self.view_shifts_inner(list))
+    }
+
+    fn view_shifts_inner(&mut self, list: &HostList) -> Option<u64> {
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[1].0 == id
