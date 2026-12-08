@@ -14991,6 +14991,15 @@ static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// ready, so G-SYNC and FreeSync run the screen at the frame rate instead of
 /// at a fixed one. Set where the swap chain is made, with [`TEARING`].
 static SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the swap chain is to be in DXGI's own full-screen state
+/// (`LARP_DISPLAY_MODE=exclusive`). That is the full screen a driver's
+/// G-SYNC setting covers even when it is left at its default "full screen
+/// only", which a borderless window is not. Set from the display mode, and
+/// cleared by Alt+Enter ([`alt_enter`]); the render thread reads it at every
+/// present and moves the swap chain there or back, since a swap chain is not
+/// thread safe and a move must wait for every held back buffer.
+static EXCLUSIVE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
@@ -15148,6 +15157,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Whether the swap chain is in DXGI's own full-screen state now
+    /// ([`EXCLUSIVE_WANTED`]), as last seen by [`Host::present`].
+    fullscreen: bool,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17632,6 +17644,12 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            // A swap chain let go of in DXGI's full-screen state leaves the
+            // screen to itself: out of it first.
+            if p.fullscreen {
+                // SAFETY: our swap chain, and no back buffer is held.
+                let _ = unsafe { p.swap_chain.SetFullscreenState(false, None) };
+            }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -17647,7 +17665,58 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        // DXGI's own full-screen state ([`EXCLUSIVE_WANTED`]): the full screen
+        // a driver's G-SYNC setting covers even when it is left at its default
+        // "full screen only", which a borderless window is not. The state is
+        // read back every frame because DXGI drops it itself when the window
+        // loses focus (Alt+Tab) or the output changes, and the next present
+        // then puts it back where it is still wanted.
+        let mut moved = false;
+        {
+            let mut actual = windows::core::BOOL(0);
+            // SAFETY: our swap chain; the call writes the flag.
+            let read = unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) };
+            let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
+            if read.is_ok() {
+                let actual = actual.as_bool();
+                if want != actual {
+                    // Nothing of ours may hold a back buffer across the move.
+                    settle_now(WHY_SYNC);
+                    crate::dlssfg::before_resize();
+                    crate::slfg::resizing();
+                    // SAFETY: no back buffer is held; every submission was waited for.
+                    match unsafe { p.swap_chain.SetFullscreenState(want, None) } {
+                        Ok(()) => {
+                            p.fullscreen = want;
+                            moved = true;
+                            tracing::info!(
+                                fullscreen = want,
+                                frame,
+                                "swap chain: DXGI's own full-screen state changed"
+                            );
+                        }
+                        Err(e) => {
+                            // Not tried again every frame: a focus or mode
+                            // change brings the next attempt, and a swap chain
+                            // taken in and out of full screen per frame is a
+                            // black screen that flickers.
+                            tracing::warn!(
+                                error = %e,
+                                fullscreen = want,
+                                frame,
+                                "swap chain: DXGI's own full-screen state not changed"
+                            );
+                            if !want {
+                                EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    p.fullscreen = actual;
+                }
+            }
+        }
+        if moved || (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -17895,11 +17964,22 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
+            // The startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|exclusive|windowed`),
+            // read here because it also decides how presents are timed below.
+            let display_mode = std::env::var("LARP_DISPLAY_MODE")
+                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
             // How presents are timed (`LARP_VSYNC`, [`sync_mode`]): at
             // interval 1 for a variable-refresh screen, whose driver turns
             // G-SYNC off for a swap chain that presents with tearing allowed.
+            // DXGI's own full-screen state (`LARP_DISPLAY_MODE=exclusive`)
+            // needs the same: a present there with `ALLOW_TEARING` is refused
+            // (`DXGI_ERROR_INVALID_CALL`).
             let mode = sync_mode();
-            let synced = matches!(mode, Some("on" | "gsync" | "vrr"));
+            let exclusive = matches!(display_mode.as_str(), "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen");
+            let synced = exclusive || matches!(mode, Some("on" | "gsync" | "vrr"));
             let adaptive = matches!(mode, Some("adaptive"));
             TEARING.store(
                 !synced && !adaptive && !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
@@ -17954,16 +18034,29 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
+            // Apply the startup display mode. Borderless is posted to the
+            // window thread so the Win32 message loop is never entered from
+            // the render thread (Issue #31 & Wine PR #23); DXGI's own
+            // full-screen state is set by the render thread at the first
+            // present, since a swap chain is not thread safe.
+            EXCLUSIVE_WANTED.store(exclusive, Ordering::Relaxed);
+            // Both kinds of full screen put the window over its monitor first:
+            // DXGI's own state takes it from there, and leaving that state
+            // leaves a window that already covers the screen.
             match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                "exclusive" | "exclusive-fullscreen" | "exclusive_fullscreen" => {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd),
+                        WM_APP_BORDERLESS,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                    tracing::info!(
+                        mode = %display_mode,
+                        "display mode: DXGI's own full-screen state, set at the first present"
+                    );
+                }
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
@@ -17998,6 +18091,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                fullscreen: false,
             })
         }
     }
@@ -18964,6 +19058,14 @@ pub fn set_borderless(on: bool) -> bool {
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
+        // In DXGI's own full-screen state the key leaves it, and the next
+        // present puts the window back as it was: the render thread moves a
+        // swap chain, never this one.
+        if EXCLUSIVE_WANTED.load(Ordering::Relaxed) {
+            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+            tracing::info!("Alt+Enter: leaving DXGI's own full-screen state");
+            return true;
+        }
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
         }
@@ -19098,9 +19200,28 @@ fn switch_borderless(hwnd: HWND) {
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        // The monitor in its own pixels, as the swap chain's are, whatever the
+        // process declared of itself: a process that declared nothing is told
+        // a monitor scaled by its DPI, and a window sized from that does not
+        // cover the screen, which is a window a swap chain leaves for DWM to
+        // compose (and one no screen of variable refresh follows).
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+        const PER_MONITOR: isize = -4;
+        // SAFETY: plain queries; the window may be gone, which only fails them.
+        let measured = unsafe {
+            let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+            let measured = GetWindowPlacement(hwnd, &mut placement).is_ok()
+                && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool();
+            if was != 0 {
+                SetThreadDpiAwarenessContext(was);
+            }
+            measured
+        };
+        if !measured {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
         }
@@ -19156,6 +19277,20 @@ fn switch_borderless(hwnd: HWND) {
             placement,
             topmost: short,
         });
+        // The client area is what the swap chain is shown in: a window that is
+        // the whole monitor in its own pixels leaves the swap chain to the
+        // screen itself (independent flip), which is the one a screen of
+        // variable refresh follows; a smaller one is composed by DWM, and no
+        // refresh setting reaches it.
+        tracing::info!(
+            left = m.left,
+            top = m.top,
+            width = m.right - m.left,
+            height = borderless_h,
+            client = ?client_size(hwnd.0 as isize),
+            composed = short,
+            "borderless: the window over its monitor"
+        );
         tracing::debug!(
             left = m.left,
             top = m.top,

@@ -211,9 +211,46 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// The screen's own pixels, declared before any window is made.
+///
+/// This executable carries no manifest of its own, so Windows takes the
+/// process as one that declared nothing: it lays every window out in pixels
+/// scaled by the display's DPI (150% on this machine) and has DWM stretch
+/// what the process draws. A swap chain in such a window is composed, and a
+/// screen of variable refresh does not follow a composed window, whatever
+/// presents are timed at. Per-monitor v2 puts the window and its swap chain
+/// in the screen's own pixels, which is what the layer reads everywhere
+/// else already ([`larp_gpu::host`] sets the same context around every
+/// monitor query). `LARP_NO_DPI_AWARE=1` leaves it as the process declared.
+#[cfg(windows)]
+fn per_monitor_dpi() {
+    if larp_core::switch::on("LARP_NO_DPI_AWARE") {
+        tracing::info!("dpi: left as the process declared it (LARP_NO_DPI_AWARE)");
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // SAFETY: called before any window exists in this process, and plain.
+    let set = unsafe { SetProcessDpiAwarenessContext(PER_MONITOR) } != 0;
+    if set {
+        tracing::info!("dpi: per-monitor v2, so the window and its swap chain are in the screen's own pixels");
+    } else {
+        // Already declared by the title or a manifest: its own answer stands.
+        tracing::info!("dpi: the process already declared its own awareness; left as it is");
+    }
+}
+
+#[cfg(not(windows))]
+fn per_monitor_dpi() {}
+
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    per_monitor_dpi();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
