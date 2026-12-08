@@ -15007,109 +15007,157 @@ static EXCLUSIVE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static EXCLUSIVE_MODE: AtomicBool = AtomicBool::new(false);
 
 /// The swap chain is moved into or out of DXGI's full-screen state by the
-/// thread that owns the window. A title thread that called
-/// `SetFullscreenState` itself deadlocked with the window thread's message
-/// pump (frame 1, no frame begun for 20 s). The title thread instead leaves
-/// a cloned reference in `FS_JOB`, posts `WM_APP_FULLSCREEN`, and waits with
-/// a bound; the window thread takes the job, makes the call, and answers on
-/// the job's own condvar. No presenter lock is ever taken by the window
-/// thread, and a timeout leaves the game running rather than hanging it.
-const WM_APP_FULLSCREEN: u32 = 0x8000 + 0x4E;
+/// thread that owns the window. Calling `SetFullscreenState` from the title
+/// thread deadlocked against the window thread's message pump (frame 1).
+/// The title thread instead leaves a cloned reference in `FS_JOB`, posts a
+/// registered message, and **does not wait**: it gives the frame back so the
+/// window thread is free to pump. The answer is picked up on a later frame
+/// through `FS_ANSWER`. No presenter lock is taken by the window thread and
+/// no frame ever blocks on the other thread.
+fn wm_fullscreen() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+            windows::core::w!("LarpGpu_DxgiFullscreenState_v1"),
+        )
+    })
+}
 
 struct FullscreenJob {
     seq: u64,
     swap_chain: IDXGISwapChain3,
     want: bool,
-    done: Arc<(Mutex<Option<windows::core::Result<()>>>, Condvar)>,
 }
 // SAFETY: a cloned COM reference passed from one thread to the window
-// thread; it is held by only one of them at a time and the condvar orders
-// the answer. Rust drops the clone on whichever side ends up with it.
+// thread; only one of them holds it at a time, and `FS_ANSWER` orders the
+// answer. Rust drops the clone on whichever side ends up with it.
 unsafe impl Send for FullscreenJob {}
 
+enum FsAnswer {
+    Pending { seq: u64, deadline: std::time::Instant, want: bool },
+    Finished { seq: u64, want: bool, ok: bool },
+}
+
 static FS_JOB: Mutex<Option<FullscreenJob>> = Mutex::new(None);
+static FS_ANSWER: Mutex<Option<FsAnswer>> = Mutex::new(None);
 static FS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// When the last full-screen request failed or timed out. A failure is not
 /// retried every frame: a window taken in and out of full screen each frame
-/// flickers black, and a driver that refused once rarely changes its mind
-/// within the same second.
+/// flickers black.
 static EXCLUSIVE_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// How many switch attempts failed. The window thread is still starting up
-/// at frame 1: its message pump may not be running yet, so one timeout is not
-/// a reason to give up on the mode for the whole run. Three are.
+/// How many switch attempts failed. Three failures hand the mode back.
 static EXCLUSIVE_FAILS: AtomicU32 = AtomicU32::new(0);
 
-/// Asks the window thread to make the full-screen change and waits, at most
-/// 1.5 s plus a 2 s grace for a call the window thread has already taken.
-/// Returns `false` on any failure or timeout: the caller then falls back to
-/// borderless instead of waiting on the game's thread.
-fn request_fullscreen_state(hwnd: HWND, swap_chain: &IDXGISwapChain3, want: bool) -> bool {
-    // The same thread as the window: SendMessage is inlined, no other
-    // thread's message pump can be involved, so the direct call is safe.
+enum FsStep {
+    /// Nothing to do this frame.
+    Idle,
+    /// Hand the frame back so the window thread can pump the message.
+    Wait,
+    /// A request completed (or was refused) on this frame.
+    Changed { ok: bool, want: bool },
+}
+
+/// Non-blocking state machine for one frame. Called while the title thread
+/// holds `self.presenter`; it never waits on another thread.
+fn fullscreen_step(
+    hwnd: HWND,
+    swap_chain: &IDXGISwapChain3,
+    observed: Option<bool>,
+    foreground: bool,
+    iconic: bool,
+) -> FsStep {
+    let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
+
+    // First, what did the window thread answer?
+    match FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(FsAnswer::Finished { seq, want: answered, ok }) => {
+            tracing::info!(seq, want = answered, ok, "full screen: the window thread answered");
+            return FsStep::Changed { ok, want: answered };
+        }
+        Some(FsAnswer::Pending { seq, deadline, want: pending }) => {
+            let now = std::time::Instant::now();
+            if now < deadline {
+                *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(FsAnswer::Pending { seq, deadline, want: pending });
+                return FsStep::Wait;
+            }
+            // The deadline passed. If the job is still in the slot, the
+            // window thread never pumped the message: reclaim and drop it.
+            if let Some(job) = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                drop(job);
+                tracing::warn!(seq, want = pending, "full screen: the window thread did not take the request");
+                return FsStep::Changed { ok: false, want: pending };
+            }
+            // It took the job and is still inside the driver: grace, but no
+            // second post while that call is running.
+            let grace = deadline + std::time::Duration::from_secs(2);
+            if now < grace {
+                *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(FsAnswer::Pending { seq, deadline: grace, want: pending });
+                return FsStep::Wait;
+            }
+            tracing::error!(seq, want = pending, "full screen: the window thread is still inside SetFullscreenState");
+            return FsStep::Changed { ok: false, want: pending };
+        }
+        None => {}
+    }
+
+    let Some(observed) = observed else { return FsStep::Idle };
+    if want == observed {
+        return FsStep::Idle;
+    }
+    let cooling = EXCLUSIVE_RETRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
+    if want && (iconic || cooling) {
+        return FsStep::Idle;
+    }
+
+    // Nothing of ours may hold a back buffer across the move.
+    settle_now(WHY_SYNC);
+    crate::dlssfg::before_resize();
+    crate::slfg::resizing();
+
     // SAFETY: plain thread-id queries.
     let window_thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     let here = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     if window_thread != 0 && window_thread == here {
-        // SAFETY: our swap chain, and no back buffer is held by the caller.
-        return unsafe { swap_chain.SetFullscreenState(want, None) }.is_ok();
+        // The window's own thread: SendMessage is inlined, cannot deadlock.
+        let ok = unsafe { swap_chain.SetFullscreenState(want, None) }.is_ok();
+        return FsStep::Changed { ok, want };
     }
 
     let seq = FS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let done = Arc::new((Mutex::new(None), Condvar::new()));
     {
         let mut slot = FS_JOB.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
-            return false; // a previous request was not answered yet
+            return FsStep::Idle;
         }
-        *slot = Some(FullscreenJob {
-            seq,
-            swap_chain: swap_chain.clone(),
-            want,
-            done: done.clone(),
-        });
+        *slot = Some(FullscreenJob { seq, swap_chain: swap_chain.clone(), want });
     }
+    *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FsAnswer::Pending {
+        seq,
+        deadline: std::time::Instant::now() + std::time::Duration::from_millis(1500),
+        want,
+    });
     // SAFETY: a plain post to the window of this swap chain.
-    if unsafe { PostMessageW(Some(hwnd), WM_APP_FULLSCREEN, WPARAM(usize::from(want)), LPARAM(seq as isize)) }.is_err() {
+    if unsafe {
+        PostMessageW(Some(hwnd), wm_fullscreen(), WPARAM(usize::from(want)), LPARAM(seq as isize))
+    }
+    .is_err()
+    {
         drop(FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take());
-        return false;
+        *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        tracing::warn!(seq, want, "full screen: the request could not be posted");
+        return FsStep::Changed { ok: false, want };
     }
-    let (lock, cv) = &*done;
-    let answer = {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (guard, timed_out) = cv
-            .wait_timeout_while(guard, std::time::Duration::from_millis(1500), |a| a.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() && timed_out.timed_out() {
-            None
-        } else {
-            guard.clone()
-        }
-    };
-    if answer.is_none() {
-        // Either the window thread never pumped the message (take the job
-        // back and drop its reference) or it is inside the driver call
-        // (leave it alone; it will release the reference when it returns).
-        if let Some(job) = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            drop(job);
-            tracing::warn!(seq, want, "full screen: the window thread did not take the request in 1.5 s");
-            return false;
-        }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (guard, timed_out) = cv
-            .wait_timeout_while(guard, std::time::Duration::from_millis(2000), |a| a.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        let answer = guard.clone();
-        drop(guard);
-        if timed_out.timed_out() && answer.is_none() {
-            tracing::error!(seq, want, "full screen: the window thread is still inside SetFullscreenState");
-            return false;
-        }
-        return answer.is_some_and(|r| r.is_ok());
-    }
-    answer.is_some_and(|r| r.is_ok())
+    tracing::info!(seq, want, window_thread, here, foreground, "full screen: request posted");
+    FsStep::Wait
 }
+
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
@@ -17782,38 +17830,40 @@ impl Host {
         // loses focus (Alt+Tab) or the output changes, and the next present
         // then puts it back where it is still wanted.
         let mut moved = false;
+        // The DXGI full-screen move is a cross-frame state machine: posting
+        // the request ends this frame so the window thread can pump it, and
+        // the answer is consumed on a later frame. Nothing here waits.
         {
             let mut actual = windows::core::BOOL(0);
             // SAFETY: our swap chain; the call writes the flag.
-            let read = unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) };
-            let want = EXCLUSIVE_WANTED.load(Ordering::Relaxed);
-            if read.is_ok() {
-                let observed = actual.as_bool();
-                // DXGI drops its own full-screen state on Alt+Tab. Do not ask
-                // for a window that is minimised, and never inside the second
-                // after a failure. Foreground is only a note: at startup the
-                // title's window can still become foreground a few frames in.
-                let foreground = unsafe { GetForegroundWindow() } == p.hwnd;
-                let ready = !want || !unsafe { IsIconic(p.hwnd) }.as_bool();
-                let cooling = EXCLUSIVE_RETRY
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
-                if want != observed && (!want || (ready && !cooling)) {
-                    // Nothing of ours may hold a back buffer across the move.
-                    settle_now(WHY_SYNC);
-                    crate::dlssfg::before_resize();
-                    crate::slfg::resizing();
-                    if request_fullscreen_state(p.hwnd, &p.swap_chain, want) {
+            let observed = unsafe { p.swap_chain.GetFullscreenState(Some(&mut actual), None) }
+                .ok()
+                .map(|()| actual.as_bool());
+            let foreground = unsafe { GetForegroundWindow() } == p.hwnd;
+            let iconic = unsafe { IsIconic(p.hwnd) }.as_bool();
+            match fullscreen_step(p.hwnd, &p.swap_chain, observed, foreground, iconic) {
+                FsStep::Idle => {
+                    if observed.is_some_and(|a| a != p.fullscreen) {
+                        // DXGI changed the state itself (Alt+Tab, output
+                        // change): the buffers must be made again.
+                        moved = true;
+                        p.fullscreen = observed.unwrap();
+                    }
+                }
+                FsStep::Wait => {
+                    // Release the presenter lock before yielding the thread,
+                    // otherwise the window thread still cannot run.
+                    drop(presenter);
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                    return None;
+                }
+                FsStep::Changed { ok, want } => {
+                    if ok {
                         EXCLUSIVE_FAILS.store(0, Ordering::Relaxed);
                         *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         p.fullscreen = want;
                         moved = true;
-                        tracing::info!(
-                            fullscreen = want,
-                            frame,
-                            "swap chain: DXGI's own full-screen state changed"
-                        );
+                        tracing::info!(fullscreen = want, frame, "swap chain: DXGI's own full-screen state changed");
                     } else {
                         *EXCLUSIVE_RETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                         let fails = EXCLUSIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -17823,19 +17873,13 @@ impl Host {
                                 fullscreen = want, frame, fails, foreground,
                                 "swap chain: full-screen state not changed; giving up, staying borderless"
                             );
+                            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
+                            EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
                         } else {
                             tracing::warn!(
                                 fullscreen = want, frame, fails, foreground,
                                 "swap chain: full-screen state not changed; falling back to borderless and trying again"
                             );
-                        }
-                        // Keep wanting the mode after the first frame: the
-                        // window thread can still be starting its message
-                        // pump. Three failures mean it is never going to
-                        // answer, so hand the mode back to Alt+Enter.
-                        if give_up {
-                            EXCLUSIVE_WANTED.store(false, Ordering::Relaxed);
-                            EXCLUSIVE_MODE.store(false, Ordering::Relaxed);
                         }
                         p.fullscreen = false;
                         moved = true;
@@ -17843,11 +17887,6 @@ impl Host {
                             PostMessageW(Some(p.hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0))
                         };
                     }
-                } else if observed != p.fullscreen {
-                    // DXGI changed the state itself (Alt+Tab, output change):
-                    // the buffers must be made again even at the same size.
-                    moved = true;
-                    p.fullscreen = observed;
                 }
             }
         }
@@ -19189,20 +19228,27 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_FULLSCREEN {
-        // The title thread leaves a cloned reference and waits on the job's
-        // condvar. Take it out of the slot first so a timeout on that side
-        // can either reclaim it or leave us alone without racing, then make
-        // the DXGI call on the thread that owns this window.
+    if message == wm_fullscreen() {
         let job = FS_JOB.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(FullscreenJob { seq, swap_chain, want, done }) = job {
-            // SAFETY: our swap chain, on the window's own thread, and no
-            // back buffer is held (the title thread drained before posting).
+        // Log every arrival, with or without a job: a missing arrival is a
+        // different failure from an arrival after the deadline.
+        tracing::info!(
+            seq = lparam,
+            want = wparam,
+            has_job = job.is_some(),
+            tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+            "full screen: registered message arrived on the window thread"
+        );
+        if let Some(FullscreenJob { seq, swap_chain, want }) = job {
+            // SAFETY: our swap chain, on the window's own thread, and no back
+            // buffer is held (the title thread drained before posting).
             let result = unsafe { swap_chain.SetFullscreenState(want, None) };
             tracing::info!(seq, want, error = ?result.as_ref().err(), "full screen: the window thread made the change");
-            let (lock, cv) = &*done;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-            cv.notify_all();
+            *FS_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FsAnswer::Finished {
+                seq,
+                want,
+                ok: result.is_ok(),
+            });
         }
         return true;
     }
