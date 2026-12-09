@@ -2844,6 +2844,13 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`State::set_table`] with the fill note read at the call (`crate::defer`):
+    /// a deferred list's bind is replayed when the fill note of its own time may
+    /// be gone, so it goes with the note.
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -2851,7 +2858,7 @@ impl State {
         }
         let at = &mut slots[s];
         at.used = true;
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
         } else if at.table != handle || at.described == Described::None {
@@ -2903,6 +2910,22 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let views: Vec<Option<crate::descriptor::RtvRecord>> =
+            handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+        self.set_targets_recorded(list, handles, depth, &views, crate::descriptor::dsv_record(depth));
+    }
+
+    /// [`State::set_targets`] with the view records read at the call
+    /// (`crate::defer`): a deferred list replays its targets from these, since
+    /// the views its handles named then may be another's by then.
+    pub(crate) fn set_targets_recorded(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        depth: u64,
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
         if crate::host::host().is_none() {
             return;
         }
@@ -2911,16 +2934,16 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+        for view in views {
+            match view {
+                Some(record) => self.target_views.push(*record),
                 None => once!(
-                    handle = format_args!("{h:#x}"),
+                    handle = format_args!("{:#x}", handles.get(self.target_views.len()).copied().unwrap_or(0)),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = depth_view;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -8941,8 +8964,11 @@ mod host_input_views_tests {
 /// for its line: not ported, so nothing is counted and the names `crate::defer` uses exist here.
 pub(crate) mod hostcalls {
     pub(crate) const LISTS: usize = 0;
+    pub(crate) const BARRIER_NOTES: usize = 1;
 
     pub(crate) fn add(_what: usize, _value: u64) {}
+
+    pub(crate) fn note(_indirect: bool, _roots: bool) {}
 
     pub(crate) fn flush() {}
 }

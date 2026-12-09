@@ -4,6 +4,8 @@
 
 /// The one part a list translated whole is.
 pub(crate) const WHOLE: u8 = 0;
+/// The part a lane's allocation lands in.
+pub(crate) const HOOK_ALLOC: u8 = 1;
 
 /// A part being timed: nothing.
 pub(crate) struct Part;

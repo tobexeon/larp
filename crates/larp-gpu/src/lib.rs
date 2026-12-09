@@ -119,6 +119,7 @@ pub mod sharpen;
 pub mod inplace;
 mod defer;
 mod front;
+mod noteprobe;
 mod parwaits;
 mod tparts;
 mod memory;

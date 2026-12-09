@@ -487,19 +487,16 @@ unsafe impl Sync for Piece {}
 /// Whether lists are written down (`LARP_DEFER=1`).
 #[inline]
 pub(crate) fn on() -> bool {
-    static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var("LARP_DEFER").is_ok_and(|v| v.trim() == "1");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            if on {
-                start();
-            }
-            on
+    // (A lock, not a plain flag: every recording thread asks at its first reset, and the threads
+    // here are started once.)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            start();
         }
-    }
+        on
+    })
 }
 
 thread_local! {

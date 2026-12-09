@@ -26,7 +26,7 @@ pub(crate) fn xlate_fast() -> bool {
 
 pub(crate) fn boost(_on: bool) {}
 
-pub(crate) fn waited_thread(_host: &crate::host::HostList, _waited: bool, _most: bool) {}
+pub(crate) fn waited_thread(_thread: isize, _waited: bool, _most: bool) {}
 
 pub(crate) fn here(_place: u8) {}
 

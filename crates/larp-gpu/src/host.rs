@@ -1576,6 +1576,13 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
+/// How many threads to translate the deferred lists the host's own plan asks for, and the line that
+/// says why (bandaid's `larp-hle` `placement.rs` `defer_plan`): not ported, so `crate::defer` starts
+/// the 6 it did by default (or what `LARP_DEFER_WORKERS` says).
+pub(crate) fn defer_workers() -> Option<(usize, String)> {
+    None
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -15697,6 +15704,7 @@ impl Meter {
             );
             crate::prof::line(times.len() as u64);
             crate::heapahead::report(times.len() as f64);
+            crate::defer::report(times.len() as f64);
         }
         times.clear();
         self.intervals = times;

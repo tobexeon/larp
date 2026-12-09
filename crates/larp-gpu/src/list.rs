@@ -136,6 +136,10 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// The list's calls written down (`crate::defer`): from its reset to its
+    /// first call that is not written down, they are noted and translated by
+    /// the threads of `crate::defer` instead of the thread that made them.
+    defer: std::sync::Arc<crate::defer::Slot>,
 }
 
 #[derive(Default)]
@@ -162,6 +166,11 @@ impl Drop for List {
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    /// bandaid: the draw state of a part that was translated on its own (`crate::defer`'s
+    /// `Piece`): it holds the dynamic descriptor slots the part's commands name, and goes
+    /// with the part to the submission. None for a part cut at a wait or a write, whose
+    /// state is the list's.
+    state: Option<crate::draw::State>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -172,8 +181,12 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
+    // A thread that translates a piece of the list has the piece's own state.
+    let state = match crate::defer::piece_state(this as usize) {
+        Some(state) => state,
+        // SAFETY: the title passes one of our lists.
+        None => unsafe { &(*this.cast::<List>()).state },
+    };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -212,9 +225,448 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 }
 
 /// The host list behind a title list, if there is a host GPU.
+/// bandaid (`crate::defer`): the list's notes, if its calls are being
+/// written down (from its reset to its close, or to the first call that is
+/// not written down).
+#[inline]
+fn noting<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate::defer::Notes>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let slot = &unsafe { &*this.cast::<List>() }.defer;
+    // (Not on a thread that runs notes: the calls it makes through the title's entry points,
+    // a barrier or a copy, are the notes' own, and with pieces the list may be noting still.)
+    (slot.phase.load(std::sync::atomic::Ordering::Relaxed) == crate::defer::NOTING && !crate::defer::replaying())
+        .then(|| crate::defer::locked(&slot.notes, crate::defer::L_NOTES))
+}
+
+/// bandaid (`crate::defer`): a draw was written down; after `LARP_DEFER_PIECE` of them the
+/// notes so far go to the translating threads as a piece of their own.
+#[inline]
+fn drew(this: This, mut n: std::sync::MutexGuard<'_, crate::defer::Notes>) {
+    n.worked();
+    n.draws += 1;
+    if crate::defer::tail_on() {
+        let at = n.notes.len() as u32;
+        n.seqs.push((at, crate::defer::SLOT_SEQ.load(std::sync::atomic::Ordering::Relaxed)));
+    }
+    let most = crate::defer::piece();
+    if most != 0 && n.draws >= most {
+        // SAFETY: the title passes one of our lists.
+        let slot = &unsafe { &*this.cast::<List>() }.defer;
+        crate::defer::cut(this as usize, slot, &mut n);
+    }
+}
+
+/// bandaid (`crate::defer`): the pieces cut off the list's recording are translated (waited
+/// for, or done here) and become the list's earlier parts, in order, ahead of the host list
+/// the list goes on in. On the list's own thread only.
+#[cold]
+fn take_pieces(this: This) {
+    // SAFETY: the title passes one of our lists; a list is used by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let slot = list.defer.clone();
+    for (host, state) in crate::defer::take_pieces(this as usize, &slot) {
+        list.earlier.push(Part { waits: Vec::new(), host, state: Some(state) });
+    }
+}
+
+/// bandaid (`crate::defer`): returns when what was written down of the
+/// list has been translated (at once if nothing is, the usual case with
+/// the switch off: one load).
+#[inline]
+pub(crate) fn settle(this: This, why: &'static str) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let slot = &unsafe { &*this.cast::<List>() }.defer;
+    if slot.phase.load(std::sync::atomic::Ordering::Relaxed) != crate::defer::DIRECT {
+        crate::defer::settle(this as usize, slot, why, false);
+    }
+    if slot.pieces_out.load(std::sync::atomic::Ordering::Relaxed) != 0 && !crate::defer::replaying_list(this as usize) {
+        take_pieces(this);
+    }
+}
+
+/// [`settle`] for a list the title executes.
+/// bandaid (`LARP_EXEC_HELP=1`, `crate::defer::help_on`): [`settle_execute`] for all the lists of a
+/// submission, in order, the waits for one helped by translating the later ones nothing has begun.
+pub(crate) fn settle_execute_all(lists: &[This]) {
+    // bandaid (`LARP_EXEC_ORDER=1`): this execute's lists first in the translators' line.
+    if crate::defer::exec_order_on() {
+        let ls: Vec<usize> = lists.iter().map(|&l| l as usize).collect();
+        crate::defer::to_front(&ls);
+    }
+    if !crate::defer::help_on() {
+        for &l in lists {
+            settle_execute(l);
+        }
+        return;
+    }
+    let slots: Vec<(usize, &crate::defer::Slot)> = lists
+        .iter()
+        .filter(|l| !l.is_null())
+        // SAFETY: the title passes our lists.
+        .map(|&l| (l as usize, &*unsafe { &*l.cast::<List>() }.defer))
+        .collect();
+    for i in 0..slots.len() {
+        let slot = slots[i].1;
+        if slot.phase.load(std::sync::atomic::Ordering::Relaxed) != crate::defer::DIRECT {
+            crate::defer::settle_helped(&slots, i);
+        }
+        if slot.pieces_out.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            take_pieces(slots[i].0 as This);
+        }
+    }
+}
+
+pub(crate) fn settle_execute(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let slot = &unsafe { &*this.cast::<List>() }.defer;
+    if slot.phase.load(std::sync::atomic::Ordering::Relaxed) != crate::defer::DIRECT {
+        crate::defer::settle(this as usize, slot, "execute", true);
+    }
+    if slot.pieces_out.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        take_pieces(this);
+    }
+}
+
+/// bandaid (`crate::defer`): a barrier-group call written down: the
+/// groups and their records copied. False for a group kind not known here
+/// (nothing written).
+fn groups_note_bytes(count: u32, groups: *const u8) -> usize {
+    if !crate::noteprobe::on() || groups.is_null() {
+        return 8;
+    }
+    let mut bytes = 8;
+    for i in 0..count as usize {
+        // SAFETY: the title passes `count` groups of 16 bytes: kind, count, records.
+        let n = unsafe { groups.add(16 * i + 4).cast::<u32>().read_unaligned() };
+        bytes += 16 + 64 * n as usize;
+    }
+    bytes
+}
+
+fn note_groups(n: &mut crate::defer::Notes, count: u32, groups: *const u8) -> bool {
+    // Words of a record by group kind: global 16 bytes, texture 64, buffer 40.
+    let words = |kind: u32| match kind {
+        0 => Some(2usize),
+        1 => Some(8),
+        2 => Some(5),
+        _ => None,
+    };
+    // SAFETY: the title passes `count` groups of 16 bytes: kind, count, records.
+    let group = |i: usize| unsafe {
+        let at = groups.add(16 * i);
+        (at.cast::<u32>().read_unaligned(), at.add(4).cast::<u32>().read_unaligned(), at.add(8).cast::<*const u64>().read_unaligned())
+    };
+    if (0..count as usize).any(|i| words(group(i).0).is_none() || (group(i).1 > 0 && group(i).2.is_null())) {
+        return false;
+    }
+    let at = n.wide.len();
+    let mut place = 2 * count as usize;
+    for i in 0..count as usize {
+        let (kind, records, _) = group(i);
+        n.wide.push(u64::from(kind) | u64::from(records) << 32);
+        n.wide.push(place as u64);
+        place += words(kind).unwrap_or(0) * records as usize;
+    }
+    for i in 0..count as usize {
+        let (kind, records, from) = group(i);
+        for k in 0..words(kind).unwrap_or(0) * records as usize {
+            // SAFETY: the group's records, as many as it says.
+            n.wide.push(unsafe { from.add(k).read_unaligned() });
+        }
+    }
+    n.notes.push(crate::defer::Note::BarrierGroups { at: at as u32, count });
+    true
+}
+
+/// bandaid (`crate::defer`): the rectangles of a clear, copied.
+fn clear_rects(count: u32, rects: *const Rect) -> Vec<[i32; 4]> {
+    if count == 0 || rects.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `count` rectangles of four integers.
+    unsafe { std::slice::from_raw_parts(rects.cast::<[i32; 4]>(), count as usize) }.to_vec()
+}
+
+/// bandaid (`crate::defer`): runs the calls written down of `this`, in
+/// order, through the methods there were before. The calling thread has
+/// the list for itself ([`crate::defer::settle`]).
+pub(crate) fn replay(this: This, n: &crate::defer::Notes) {
+    if replay_lean_on() {
+        return replay_lean(this, n);
+    }
+    use crate::defer::Note as N;
+    for (at, note) in n.notes.iter().enumerate() {
+        if crate::parwaits::on() {
+            note_counted(note);
+        }
+        if crate::defer::tail_on() {
+            crate::defer::NOTE_AT.set(at as u32);
+        }
+        match *note {
+            N::Reset(pipeline) => with_state(this, |host, state| {
+                crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+                host.reset();
+                crate::cardzones::own(host, crate::cardzones::START);
+                state.reset(pipeline as This);
+            }),
+            N::Close => {
+                if let Some(host) = host_list(this) {
+                    host.close();
+                }
+            }
+            N::Pipeline(p) => with_state(this, |_, s| s.set_pipeline(p as This)),
+            N::Topology(t) => with_state(this, |l, s| s.set_topology(l, t)),
+            N::Viewports { at, count } => {
+                with_state(this, |l, s| s.set_viewports(l, &n.viewports[at as usize..(at + count) as usize]))
+            }
+            N::Scissors { at, count } => {
+                with_state(this, |l, s| s.set_scissors(l, &n.rects[at as usize..(at + count) as usize]))
+            }
+            N::BlendFactor(f) => with_state(this, |l, s| s.set_blend_factor(l, f.as_ref())),
+            N::StencilRef(r) => with_state(this, |l, s| s.set_stencil_ref(l, r)),
+            N::DepthBounds(a, b) => with_state(this, |l, s| s.set_depth_bounds(l, a, b)),
+            N::QuadMask(m) => with_state(this, |_, s| s.set_quad_mask(m)),
+            N::Heaps { at, count } => {
+                let heaps: Vec<This> = n.wide[at as usize..(at + count) as usize].iter().map(|&p| p as This).collect();
+                with_state(this, |_, s| s.set_heaps(&heaps));
+            }
+            N::Table { compute, slot, handle, noted } => {
+                with_state(this, |_, s| s.set_table_noted(compute, slot, handle, noted))
+            }
+            N::Constants { compute, slot, offset, at, count } => with_state(this, |_, s| {
+                s.set_constants(compute, slot, &n.words[at as usize..(at + count) as usize], offset)
+            }),
+            N::View { compute, slot, address, size } => with_state(this, |_, s| s.set_view(compute, slot, address, size)),
+            N::IndexBuffer(v) => with_state(this, |_, s| s.set_index_buffer(v.as_ref())),
+            N::VertexBuffers { start, count, at, clear } => with_state(this, |_, s| {
+                if clear {
+                    s.clear_vertex_buffers(start, count);
+                } else {
+                    s.set_vertex_buffers(start, &n.vertex[at as usize..(at + count) as usize]);
+                }
+            }),
+            N::Targets(at) => {
+                let t = &n.targets[at as usize];
+                with_state(this, |l, s| s.set_targets_recorded(l, &t.handles, t.depth, &t.views, t.depth_view));
+            }
+            N::Draw([a, b, c, d]) => with_state(this, |l, s| s.draw(l, a, b, c, d)),
+            N::DrawIndexed([a, b, c, d, e]) => with_state(this, |l, s| s.draw_indexed(l, a, b, c, d as i32, e)),
+            N::Dispatch { x, y, z, threads } => with_state(this, |l, s| s.dispatch(l, x, y, z, threads)),
+            N::DispatchMesh(x) => with_state(this, |l, s| s.dispatch_mesh(l, x)),
+            N::ExecuteIndirect { signature, max, arguments, offset, count, count_offset } => {
+                execute_indirect(this, signature as This, max, arguments as This, offset, count as This, count_offset)
+            }
+            N::BarrierGroups { at, count } => {
+                let at = at as usize;
+                let groups: Vec<[u64; 2]> = (0..count as usize)
+                    .map(|i| [n.wide[at + 2 * i], n.wide[at..].as_ptr().wrapping_add(n.wide[at + 2 * i + 1] as usize) as u64])
+                    .collect();
+                barrier_groups(this, count, groups.as_ptr().cast());
+            }
+            N::Clear(at) => {
+                let c = &n.clears[at as usize];
+                let rects = if c.rects.is_empty() { std::ptr::null() } else { c.rects.as_ptr().cast::<Rect>() };
+                if c.depth_clear {
+                    clear_dsv_now(this, c.record, c.flags, c.depth, c.stencil, c.rects.len() as u32, rects);
+                } else if let Some(color) = &c.color {
+                    clear_rtv_now(this, c.record, color, c.rects.len() as u32, rects);
+                }
+            }
+            N::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+                copy_buffer_region(this, dst as This, dst_offset, src as This, src_offset, len)
+            }
+            N::CopyResource { dst, src } => copy_resource(this, dst as This, src as This),
+            N::UploadBlock { at, size } => with_state(this, |_, s| s.upload_block(at, size)),
+            N::Write { address, value, kind } => match kind {
+                0 => defer_write(this, address, Written::Value(value), 4),
+                1 => defer_write(this, address, Written::Value(value), 8),
+                2 => defer_write(this, address, Written::GpuTimestamp, 8),
+                _ => defer_write(this, address, Written::SystemTimestamp, 8),
+            },
+        }
+    }
+}
+
+/// bandaid (counted with `LARP_PAR_WAITS`, `crate::draw::hostcalls`): what a replayed note says of the
+/// indirect executions around it, and the barrier-group calls.
+#[inline]
+fn note_counted(note: &crate::defer::Note) {
+    use crate::defer::Note as N;
+    use crate::draw::hostcalls;
+    hostcalls::note(
+        matches!(note, N::ExecuteIndirect { .. }),
+        matches!(note, N::Table { .. } | N::Constants { .. } | N::View { .. }),
+    );
+    if matches!(note, N::BarrierGroups { .. }) {
+        hostcalls::add(hostcalls::BARRIER_NOTES, 1);
+    }
+}
+
+/// bandaid (`LARP_REPLAY=lean`, off by default): [`replay`] with the host list and the draw state's
+/// lock taken once for a run of notes that go to the state, not once a note (47,800 notes a frame in the heavy
+/// scene), and the heaps of a note on the stack. The lock is let go before every note whose entry point takes the
+/// list or the state itself (close, indirect executions, barrier groups, clears, copies, writes). The thread has the
+/// list for itself while it replays ([`crate::defer::settle`]), so nothing else takes the lock meanwhile.
+fn replay_lean_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_REPLAY").is_ok_and(|v| v.trim() == "lean");
+        if on {
+            tracing::info!("deferred lists: notes replayed with the state's lock held over runs of notes (LARP_REPLAY=lean)");
+        }
+        on
+    })
+}
+
+fn replay_lean(this: This, n: &crate::defer::Notes) {
+    use crate::defer::Note as N;
+    let Some(host) = host_list(this) else { return };
+    let state = match crate::defer::piece_state(this as usize) {
+        Some(state) => state,
+        // SAFETY: the title passes one of our lists.
+        None => unsafe { &(*this.cast::<List>()).state },
+    };
+    let mut held: Option<std::sync::MutexGuard<'_, crate::draw::State>> = None;
+    macro_rules! ws {
+        (|$l:pat_param, $s:pat_param| $body:expr) => {{
+            let guard = held.get_or_insert_with(|| state.lock().unwrap_or_else(|e| e.into_inner()));
+            let $l = host;
+            let $s: &mut crate::draw::State = &mut *guard;
+            $body
+        }};
+    }
+    for (at, note) in n.notes.iter().enumerate() {
+        if crate::parwaits::on() {
+            note_counted(note);
+        }
+        if crate::defer::tail_on() {
+            crate::defer::NOTE_AT.set(at as u32);
+        }
+        match *note {
+            N::Reset(pipeline) => ws!(|host, state| {
+                host.reset();
+                crate::cardzones::own(host, crate::cardzones::START);
+                state.reset(pipeline as This);
+            }),
+            N::Close => {
+                held = None;
+                if let Some(host) = host_list(this) {
+                    host.close();
+                }
+            }
+            N::Pipeline(p) => ws!(|_, s| s.set_pipeline(p as This)),
+            N::Topology(t) => ws!(|l, s| s.set_topology(l, t)),
+            N::Viewports { at, count } => {
+                ws!(|l, s| s.set_viewports(l, &n.viewports[at as usize..(at + count) as usize]))
+            }
+            N::Scissors { at, count } => {
+                ws!(|l, s| s.set_scissors(l, &n.rects[at as usize..(at + count) as usize]))
+            }
+            N::BlendFactor(f) => ws!(|l, s| s.set_blend_factor(l, f.as_ref())),
+            N::StencilRef(r) => ws!(|l, s| s.set_stencil_ref(l, r)),
+            N::DepthBounds(a, b) => ws!(|l, s| s.set_depth_bounds(l, a, b)),
+            N::QuadMask(m) => ws!(|_, s| s.set_quad_mask(m)),
+            N::Heaps { at, count } => {
+                let mut heaps = [std::ptr::null_mut::<std::ffi::c_void>() as This; 4];
+                let wide = &n.wide[at as usize..(at + count) as usize];
+                if wide.len() <= heaps.len() {
+                    for (h, &p) in heaps.iter_mut().zip(wide) {
+                        *h = p as This;
+                    }
+                    let heaps = &heaps[..wide.len()];
+                    ws!(|_, s| s.set_heaps(heaps));
+                } else {
+                    let heaps: Vec<This> = wide.iter().map(|&p| p as This).collect();
+                    ws!(|_, s| s.set_heaps(&heaps));
+                }
+            }
+            N::Table { compute, slot, handle, noted } => {
+                ws!(|_, s| s.set_table_noted(compute, slot, handle, noted))
+            }
+            N::Constants { compute, slot, offset, at, count } => ws!(|_, s| {
+                s.set_constants(compute, slot, &n.words[at as usize..(at + count) as usize], offset)
+            }),
+            N::View { compute, slot, address, size } => ws!(|_, s| s.set_view(compute, slot, address, size)),
+            N::IndexBuffer(v) => ws!(|_, s| s.set_index_buffer(v.as_ref())),
+            N::VertexBuffers { start, count, at, clear } => ws!(|_, s| {
+                if clear {
+                    s.clear_vertex_buffers(start, count);
+                } else {
+                    s.set_vertex_buffers(start, &n.vertex[at as usize..(at + count) as usize]);
+                }
+            }),
+            N::Targets(at) => {
+                let t = &n.targets[at as usize];
+                ws!(|l, s| s.set_targets_recorded(l, &t.handles, t.depth, &t.views, t.depth_view));
+            }
+            N::Draw([a, b, c, d]) => ws!(|l, s| s.draw(l, a, b, c, d)),
+            N::DrawIndexed([a, b, c, d, e]) => ws!(|l, s| s.draw_indexed(l, a, b, c, d as i32, e)),
+            N::Dispatch { x, y, z, threads } => ws!(|l, s| s.dispatch(l, x, y, z, threads)),
+            N::DispatchMesh(x) => ws!(|l, s| s.dispatch_mesh(l, x)),
+            N::ExecuteIndirect { signature, max, arguments, offset, count, count_offset } => {
+                held = None;
+                execute_indirect(this, signature as This, max, arguments as This, offset, count as This, count_offset)
+            }
+            N::BarrierGroups { at, count } => {
+                held = None;
+                let at = at as usize;
+                let groups: Vec<[u64; 2]> = (0..count as usize)
+                    .map(|i| [n.wide[at + 2 * i], n.wide[at..].as_ptr().wrapping_add(n.wide[at + 2 * i + 1] as usize) as u64])
+                    .collect();
+                barrier_groups(this, count, groups.as_ptr().cast());
+            }
+            N::Clear(at) => {
+                held = None;
+                let c = &n.clears[at as usize];
+                let rects = if c.rects.is_empty() { std::ptr::null() } else { c.rects.as_ptr().cast::<Rect>() };
+                if c.depth_clear {
+                    clear_dsv_now(this, c.record, c.flags, c.depth, c.stencil, c.rects.len() as u32, rects);
+                } else if let Some(color) = &c.color {
+                    clear_rtv_now(this, c.record, color, c.rects.len() as u32, rects);
+                }
+            }
+            N::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+                held = None;
+                copy_buffer_region(this, dst as This, dst_offset, src as This, src_offset, len)
+            }
+            N::CopyResource { dst, src } => {
+                held = None;
+                copy_resource(this, dst as This, src as This)
+            }
+            N::UploadBlock { at, size } => ws!(|_, s| s.upload_block(at, size)),
+            N::Write { address, value, kind } => match { held = None; kind } {
+                0 => defer_write(this, address, Written::Value(value), 4),
+                1 => defer_write(this, address, Written::Value(value), 8),
+                2 => defer_write(this, address, Written::GpuTimestamp, 8),
+                _ => defer_write(this, address, Written::SystemTimestamp, 8),
+            },
+        }
+    }
+}
+
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let slot = &unsafe { &*this.cast::<List>() }.defer;
+    if slot.phase.load(std::sync::atomic::Ordering::Relaxed) != crate::defer::DIRECT
+        || slot.pieces_out.load(std::sync::atomic::Ordering::Relaxed) != 0
+    {
+        // bandaid: a thread that translates a piece of the list has the piece's own host list.
+        if let Some(host) = crate::defer::piece_host(this as usize) {
+            return Some(host);
+        }
+        settle(this, "another call");
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
@@ -250,6 +702,11 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    // bandaid: work of the layer's goes into the host list where the title's calls stand, so
+    // the calls written down so far are translated first (without it the copy of an
+    // acceleration structure was recorded into a host list a worker was translating into, and
+    // the driver faulted).
+    settle(this, "the layer's work in the list");
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -330,7 +787,7 @@ fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::Sta
 }
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+pub(crate) fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
@@ -523,7 +980,7 @@ fn cut_with(
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, state: None });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -645,7 +1102,7 @@ fn end_at_write_with(
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, state: None });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -945,6 +1402,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        defer: crate::defer::Slot::new(),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
@@ -966,6 +1424,11 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    settle(this, "release");
+    // (Listed for the lists that are written down; a list still referenced stays one of them
+    // and is listed again at its next reset.)
+    // SAFETY: the title passes one of our lists.
+    crate::defer::unlisted(this as usize, &unsafe { &*this.cast::<List>() }.defer);
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -974,7 +1437,12 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    if let Some(mut n) = noting(this) {
+        n.notes.push(crate::defer::Note::Close);
+        drop(n);
+        // SAFETY: the title passes one of our lists.
+        crate::defer::queue(this as usize, &unsafe { &*this.cast::<List>() }.defer);
+    } else if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -986,6 +1454,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    // The recording before, if it was written down, is translated first.
+    settle(this, "reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1006,6 +1476,19 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+    if crate::defer::on() {
+        // From here the list's calls are written down (`crate::defer`): the
+        // host list is reset when they are translated.
+        // SAFETY: the title passes one of our lists.
+        let slot = &unsafe { &*this.cast::<List>() }.defer;
+        crate::defer::listed(this as usize, slot);
+        let mut n = crate::defer::locked(&slot.notes, crate::defer::L_NOTES);
+        n.clear();
+        let pipeline = n.pin(pipeline);
+        n.notes.push(crate::defer::Note::Reset(pipeline));
+        slot.phase.store(crate::defer::NOTING, std::sync::atomic::Ordering::Release);
+        return S_OK;
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -1099,6 +1582,8 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    settle(this, "barrier");
+    let _probe = crate::noteprobe::timed(this as usize, 8 + 32 * count as usize, false);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1267,6 +1752,11 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _probe = crate::noteprobe::timed(this as usize, 48, false);
+    if let Some(mut n) = noting(this) {
+        n.notes.push(crate::defer::Note::CopyBufferRegion { dst: dst as usize, dst_offset, src: src as usize, src_offset, len });
+        return;
+    }
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1293,6 +1783,9 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "copy_resource");
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
@@ -1353,6 +1846,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    settle(this, "copy_texture_region");
+    let _probe = crate::noteprobe::timed(this as usize, 112, false);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1709,6 +2204,8 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    settle(this, "resolve");
+    let _probe = crate::noteprobe::timed(this as usize, 40, false);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1775,8 +2272,23 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "clear_rtv");
+    clear_rtv_now(this, crate::descriptor::rtv_record(handle), color, count, rects)
+}
+
+/// `ClearRenderTargetView` for the view `record`, the one its handle named at the call (a deferred
+/// list replays it from this, `crate::defer`).
+fn clear_rtv_now(
+    this: This,
+    record: Option<crate::descriptor::RtvRecord>,
+    color: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+    let (Some(list), Some(record)) = (host_list(this), record)
     else {
         return;
     };
@@ -1825,9 +2337,26 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "clear_dsv");
+    clear_dsv_now(this, crate::descriptor::dsv_record(handle), flags, depth, stencil, count, rects)
+}
+
+/// `ClearDepthStencilView` for the view `record`, the one its handle named at the call (a deferred
+/// list replays it from this, `crate::defer`).
+fn clear_dsv_now(
+    this: This,
+    record: Option<crate::descriptor::RtvRecord>,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: *const Rect,
+) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+    let (Some(list), Some(record)) = (host_list(this), record)
     else {
         return;
     };
@@ -1874,6 +2403,9 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "copy_memory");
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1953,6 +2485,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    settle(this, "begin_query");
+    let _probe = crate::noteprobe::timed(this as usize, 24, false);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1960,6 +2494,8 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    settle(this, "end_query");
+    let _probe = crate::noteprobe::timed(this as usize, 24, false);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1986,6 +2522,9 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "resolve_queries");
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2038,8 +2577,14 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    crate::noteprobe::call(this as usize, 24);
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    if let Some(mut n) = noting(this) {
+        let pipeline = n.pin(pipeline);
+        n.notes.push(crate::defer::Note::Pipeline(pipeline));
+        return;
+    }
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
@@ -2061,6 +2606,8 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    settle(this, "sync_wait");
+    crate::noteprobe::call(this as usize, 16);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2090,6 +2637,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let _part = crate::tparts::part(crate::tparts::HOOK_ALLOC);
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2097,6 +2645,9 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "allocate_upload");
         return std::ptr::null_mut();
     }
     let mut block = vec![0u8; len];
@@ -2134,6 +2685,11 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::Topology(topology));
+            return;
+        }
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2141,40 +2697,106 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        crate::noteprobe::call(this as usize, 8 + 24 * count as usize);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
+        if let Some(mut n) = super::noting(this) {
+            let v = items(viewports, count);
+            let at = n.viewports.len() as u32;
+            n.viewports.extend_from_slice(v);
+            n.notes.push(crate::defer::Note::Viewports { at, count: v.len() as u32 });
+            return;
+        }
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        crate::noteprobe::call(this as usize, 8 + 16 * count as usize);
+        if let Some(mut n) = super::noting(this) {
+            let v = items(rects, count);
+            let at = n.rects.len() as u32;
+            n.rects.extend_from_slice(v);
+            n.notes.push(crate::defer::Note::Scissors { at, count: v.len() as u32 });
+            return;
+        }
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        crate::noteprobe::call(this as usize, 24);
+        if let Some(mut n) = super::noting(this) {
+            // SAFETY: the title passes four floats or null.
+            n.notes.push(crate::defer::Note::BlendFactor(unsafe { factor.as_ref() }.copied()));
+            return;
+        }
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::StencilRef(reference));
+            return;
+        }
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::DepthBounds(min, max));
+            return;
+        }
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::QuadMask(mask));
+            return;
+        }
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        crate::noteprobe::call(this as usize, 8 + 8 * count as usize);
+        if let Some(mut n) = super::noting(this) {
+            let v = items(heaps, count);
+            let at = n.wide.len() as u32;
+            n.wide.extend(v.iter().map(|&h| h as u64));
+            n.notes.push(crate::defer::Note::Heaps { at, count: v.len() as u32 });
+            return;
+        }
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        crate::noteprobe::call(this as usize, 32);
         let _zone = larp_tracy::zone_fine!("list: table");
+        if let Some(mut n) = super::noting(this) {
+            let noted = crate::tablefill::noted(handle);
+            n.table_bound(true, slot, handle, noted);
+            n.notes.push(crate::defer::Note::Table { compute: true, slot, handle, noted });
+            return;
+        }
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        crate::noteprobe::call(this as usize, 32);
         let _zone = larp_tracy::zone_fine!("list: table");
+        if let Some(mut n) = super::noting(this) {
+            let noted = crate::tablefill::noted(handle);
+            n.table_bound(false, slot, handle, noted);
+            n.notes.push(crate::defer::Note::Table { compute: false, slot, handle, noted });
+            return;
+        }
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            let at = n.words.len() as u32;
+            n.words.push(value);
+            n.notes.push(crate::defer::Note::Constants { compute: true, slot, offset, at, count: 1 });
+            return;
+        }
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2183,6 +2805,13 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        crate::noteprobe::call(this as usize, 16);
+        if let Some(mut n) = super::noting(this) {
+            let at = n.words.len() as u32;
+            n.words.push(value);
+            n.notes.push(crate::defer::Note::Constants { compute: false, slot, offset, at, count: 1 });
+            return;
+        }
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2192,7 +2821,15 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        crate::noteprobe::call(this as usize, 8 + (4 * count as usize).next_multiple_of(8));
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if let Some(mut n) = super::noting(this) {
+            let v = items(values, count);
+            let at = n.words.len() as u32;
+            n.words.extend_from_slice(v);
+            n.notes.push(crate::defer::Note::Constants { compute: true, slot, offset, at, count: v.len() as u32 });
+            return;
+        }
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2204,22 +2841,40 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        crate::noteprobe::call(this as usize, 8 + (4 * count as usize).next_multiple_of(8));
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if let Some(mut n) = super::noting(this) {
+            let v = items(values, count);
+            let at = n.words.len() as u32;
+            n.words.extend_from_slice(v);
+            n.notes.push(crate::defer::Note::Constants { compute: false, slot, offset, at, count: v.len() as u32 });
+            return;
+        }
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: true, slot, address, size: 0 });
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: false, slot, address, size: 0 });
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
@@ -2241,28 +2896,54 @@ mod state {
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: true, slot, address, size: size });
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: false, slot, address, size: size });
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: true, slot, address, size: size });
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::View { compute: false, slot, address, size: size });
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        crate::noteprobe::call(this as usize, 24);
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
+        if let Some(mut n) = super::noting(this) {
+            // SAFETY: the title passes a view or null.
+            n.notes.push(crate::defer::Note::IndexBuffer(unsafe { view.as_ref() }.copied()));
+            return;
+        }
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
@@ -2271,7 +2952,19 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        crate::noteprobe::call(this as usize, 8 + 16 * count as usize);
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+        if let Some(mut n) = super::noting(this) {
+            if views.is_null() {
+                n.notes.push(crate::defer::Note::VertexBuffers { start, count, at: 0, clear: true });
+            } else {
+                let v = items(views, count);
+                let at = n.vertex.len() as u32;
+                n.vertex.extend_from_slice(v);
+                n.notes.push(crate::defer::Note::VertexBuffers { start, count: v.len() as u32, at, clear: false });
+            }
+            return;
+        }
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2289,6 +2982,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        let _probe = crate::noteprobe::timed(this as usize, 16 + 48 * (count as usize + 1), false);
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2324,6 +3018,17 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if let Some(mut n) = super::noting(this) {
+            let at = n.targets.len() as u32;
+            n.targets.push(crate::defer::Targets {
+                handles: handles.to_vec(),
+                depth,
+                views: handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect(),
+                depth_view: crate::descriptor::dsv_record(depth),
+            });
+            n.notes.push(crate::defer::Note::Targets(at));
+            return;
+        }
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2333,30 +3038,54 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _probe = crate::noteprobe::timed(this as usize, 24, true);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::Draw([vertices, instances, first, first_instance]));
+            super::drew(this, n);
+            return;
+        }
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _probe = crate::noteprobe::timed(this as usize, 24, true);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::Dispatch { x, y, z, threads: false });
+            n.worked();
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        let _probe = crate::noteprobe::timed(this as usize, 24, true);
         super::count_dispatch();
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::Dispatch { x, y, z, threads });
+            n.worked();
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _probe = crate::noteprobe::timed(this as usize, 24, true);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
+        }
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::DispatchMesh(x));
+            super::drew(this, n);
+            return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
@@ -2370,11 +3099,17 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _probe = crate::noteprobe::timed(this as usize, 40, true);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+            return;
+        }
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::DispatchMesh(x));
+            super::drew(this, n);
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -2461,6 +3196,9 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "execute_indirect");
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     if max == 0 {
@@ -2657,6 +3395,9 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "wait_value");
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2666,6 +3407,9 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "wait_value64");
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2675,11 +3419,19 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _probe = crate::noteprobe::timed(this as usize, groups_note_bytes(count, groups), false);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+    }
+    if count > 0
+        && !groups.is_null()
+        && let Some(mut n) = noting(this)
+        && note_groups(&mut n, count, groups)
+    {
+        return;
     }
     if count > 0
         && let Some(list) = host_list(this)
@@ -2705,11 +3457,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    crate::noteprobe::call(this as usize, 24);
     crate::queues::write(crate::queues::WRITE_VALUE32);
+    // bandaid: written down unless a value wait has named its memory (the write then ends
+    // the host list, `end_at_write`, which is done at the call as before). Whether one has
+    // is asked here, at the call, as it was.
+    if !(address != 0 && crate::host::late() && waited(address, 4))
+        && let Some(mut n) = noting(this)
+    {
+        n.notes.push(crate::defer::Note::Write { address, value: u64::from(value), kind: 0 });
+        return;
+    }
+    settle(this, "write32 into memory a wait named");
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    crate::noteprobe::call(this as usize, 24);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2722,6 +3486,18 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         Written::SystemTimestamp => crate::queues::WRITE_SYSTEM_CLOCK,
         _ => crate::queues::WRITE_VALUE64,
     });
+    // bandaid: as in `write32`; a clock's write never ends a host list.
+    let ends = matches!(what, Written::Value(_)) && address != 0 && crate::host::late() && waited(address, 8);
+    if !ends && let Some(mut n) = noting(this) {
+        let kind = match what {
+            Written::GpuTimestamp => 2,
+            Written::SystemTimestamp => 3,
+            _ => 1,
+        };
+        n.notes.push(crate::defer::Note::Write { address, value, kind });
+        return;
+    }
+    settle(this, "write64 into memory a wait named");
     if let Written::Value(value) = what {
         value_written(this, address, value);
         write_value(this, address, what, 8);
@@ -2849,6 +3625,9 @@ extern "system" fn set_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and the
+    // rest are recorded directly.
+    settle(this, "set_marker");
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
@@ -2863,6 +3642,9 @@ extern "system" fn begin_event(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "begin_event");
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
@@ -2872,6 +3654,9 @@ extern "system" fn begin_event(
 }
 
 extern "system" fn end_event(this: This) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "end_event");
     if crate::pix::enabled() {
         apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
     }
@@ -2883,6 +3668,9 @@ extern "system" fn insert_gpu_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(this, "insert_gpu_marker");
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
         apply_pix_marker(this, decoded);
@@ -2890,6 +3678,9 @@ extern "system" fn insert_gpu_marker(
 }
 
 extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+    // A list that is noting settles here: its calls so far are translated, this one and
+    // the rest are recorded directly (the path there was before `crate::defer`).
+    settle(_this, "insert_timing_marker");
     if crate::pix::enabled() {
         crate::pix::log_timing_marker("list", opcode);
     }
@@ -3056,6 +3847,7 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+        defer: crate::defer::Slot::new(),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
         })
     }
