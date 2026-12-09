@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Whether this compute shader is one of the ray-tracing structure builder's
     /// ([`of_builder`]), cached once on first pipeline creation.
     builder: OnceLock<bool>,
+    /// Builds or consumes data in the title's culling chain (`crate::cullfirst`): its pipelines are
+    /// waited for however long they take, and never skipped.
+    pub(crate) cull: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -116,6 +119,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 builder: OnceLock::new(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -397,6 +401,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         builder: OnceLock::new(),
+        // (A mask variant of a program already made: the program it stands in for carries the flag.)
+        cull: false,
     }))
 }
 
@@ -678,7 +684,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders

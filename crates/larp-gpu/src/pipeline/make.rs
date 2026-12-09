@@ -642,6 +642,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // A pipeline of the title's culling chain is waited for however long it takes
+        // (`LARP_CULL_FIRST`, `crate::cullfirst`): one of them skipped leaves the frame's indirect mesh
+        // dispatches reading another frame's counts, and trees and objects flicker in and out.
+        if p.shaders.iter().any(|shader| shader.cull) {
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         // `LARP_PIPE_SKIP=colour`: a draw that writes colour alone and whose
         // pipeline is not lasting is skipped for this frame rather than waited
         // for; the pipeline keeps being made, so the next one with it draws.
@@ -2726,6 +2733,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             builder: OnceLock::new(),
+            cull: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
