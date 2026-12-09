@@ -1521,3 +1521,8 @@ mod stream_tests {
         );
     }
 }
+
+/// A pipeline kept alive by a deferred list's note (bandaid's `defer` holds what a note names until
+/// the note is translated): let go. Pipelines are held by `crate::pipeline`'s own tables here, so
+/// nothing is done; the name exists for the deferred lists.
+pub(crate) fn unpin(_pin: crate::object::This) {}

@@ -8936,3 +8936,13 @@ mod host_input_views_tests {
         assert!(!index_view_match(state.host_input.index, ib0));
     }
 }
+
+/// What bandaid counts of the host's own calls the layer makes while it translates a deferred list,
+/// for its line: not ported, so nothing is counted and the names `crate::defer` uses exist here.
+pub(crate) mod hostcalls {
+    pub(crate) const LISTS: usize = 0;
+
+    pub(crate) fn add(_what: usize, _value: u64) {}
+
+    pub(crate) fn flush() {}
+}

@@ -486,3 +486,11 @@ pub(crate) fn report(frames: f64) {
         text(&since(&SEEN, frames))
     );
 }
+
+/// The index of a persistent table fill at `handle`, if the table bound at that address is one the
+/// layer keeps filled itself (bandaid's `defer` waits for its notes before the title writes into
+/// one). None: no fill of ours is persistent, so writes into tables are not ordered against the
+/// deferred notes.
+pub(crate) fn persistent_at(_handle: u64) -> Option<u32> {
+    None
+}
