@@ -92,7 +92,17 @@ fn state() -> MutexGuard<'static, State> {
 #[inline]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_HEAP_AHEAD").is_ok_and(|v| v.trim() == "1") && started())
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_HEAP_AHEAD").ok();
+        let wanted = asked.as_deref().is_some_and(|v| v.trim() == "1");
+        tracing::info!(
+            asked = ?asked,
+            wanted,
+            late = crate::host::late(),
+            "heap ahead: the switch as the layer reads it"
+        );
+        wanted && started()
+    })
 }
 
 fn started() -> bool {
