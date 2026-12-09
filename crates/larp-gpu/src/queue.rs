@@ -339,6 +339,7 @@ fn submit_cut(this: This, lists: &[This]) {
             }
             host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
         }
+        drop(held);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()

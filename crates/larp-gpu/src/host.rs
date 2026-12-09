@@ -11573,7 +11573,6 @@ impl Host {
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                crate::host::sendprep::blocked();
                 let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
                     p.borrow().values().filter_map(|v| match v {
                         &Planned::Wait(l, a, b) if l == i => Some((a, b)),
@@ -11583,6 +11582,7 @@ impl Host {
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
+                        crate::host::sendprep::blocked();
                         if let Some(ref mut prelude) = prelude_sends {
                             self.flush_prelude_sends(prelude);
                         }
