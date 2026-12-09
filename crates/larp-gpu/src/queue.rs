@@ -289,7 +289,11 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    // Held across the groups a split submission sends, so a `signal` or a `wait` of this queue cannot
+    // slip between two of them (`crate::host::sendprep`); lock order stays queue.held -> the submission
+    // guard -> `Host::submitted`, as `Host::submit` and `drain_held_with` take them.
+    let held = lock(&queue(this).held);
+    let first = if held.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -313,6 +317,13 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     if first > 0 && crate::host::late() {
+        // A submission big enough to prepare ahead: split it at dependency-closed list boundaries, so
+        // the card runs one group while the CPU prepares the next (`crate::host::sendprep`; off unless
+        // `LARP_SEND_AS_PREPARED` says live or report). It puts the heap's ahead pass in each group
+        // itself (`crate::heapahead`).
+        if crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind)) {
+            return;
+        }
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.

@@ -272,10 +272,17 @@ fn take_pieces(this: This) {
     }
 }
 
+/// Whether the title's recording of this list has a sync of its own (a setup sync, [`sync_wait`]): a
+/// submission split into groups must keep such a list in its first group
+/// (`crate::host::sendprep`).
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    !this.is_null()
+        && unsafe { &*this.cast::<List>() }.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// bandaid (`crate::defer`): returns when what was written down of the
 /// list has been translated (at once if nothing is, the usual case with
 /// the switch off: one load).
-#[inline]
 pub(crate) fn settle(this: This, why: &'static str) {
     if this.is_null() {
         return;

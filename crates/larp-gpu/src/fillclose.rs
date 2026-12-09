@@ -61,6 +61,7 @@ pub(crate) struct AtClose {
 }
 
 impl AtClose {
+
     /// Whether a fill of `len` bytes from `src` (made by `from`) is held for
     /// the close, then held; else it stays a step of the submission.
     pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize, from: crate::host::StepFrom) -> bool {
