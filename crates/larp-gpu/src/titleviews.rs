@@ -458,6 +458,39 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     SHOWN.try_contains(at, end).unwrap_or_else(|| views_read().contains_span(at, end))
 }
 
+/// The views that show `[at, at + len)` now, as runs of (section handle,
+/// offset in the section, title address, bytes) in address order, runs of
+/// one section whose bytes follow on joined; false (and `out` as far as it
+/// got) if some byte of the range is no view's.
+///
+/// For `crate::inplace`: a run is where the card can copy those bytes from
+/// the section itself rather than from a copy of them. Holds only while the
+/// caller excludes changes of the mapping over the range, as [`shown`].
+pub(crate) fn runs(at: usize, len: usize, out: &mut Vec<(usize, u64, usize, usize)>) -> bool {
+    out.clear();
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let v = views_read();
+    let mut a = at;
+    while a < end {
+        // (The nearest view at or below `a` that still holds it: an empty
+        // one holds nothing.)
+        let found = v.views.range(..=a).rev().find(|(base, view)| (**base).saturating_add(view.0) > a);
+        let Some((&base, &(bytes, section, offset))) = found else {
+            return false;
+        };
+        let b = end.min(base.saturating_add(bytes));
+        let off = offset.saturating_add((a - base) as u64);
+        match out.last_mut() {
+            Some(last) if last.0 == section && last.1.saturating_add(last.3 as u64) == off => last.3 += b - a,
+            _ => out.push((section, off, a, b - a)),
+        }
+        a = b;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +566,44 @@ mod tests {
     #[test]
     fn a_range_no_view_holds_has_no_aliases() {
         assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
+    }
+
+    /// [`runs`] cuts a range where the views change section, and joins the
+    /// views of one section that follow on.
+    #[test]
+    fn runs_follow_the_views_that_show_a_range() {
+        let (a, b, c) = (0x5ec7_2001, 0x5ec7_2002, 0x5ec7_2003);
+        // (A range of its own: these tests share the views' global.)
+        let base = 0x7f00_0000_0000usize;
+        map(base, 0x10000, a, 0x1000);
+        map(base + 0x10000, 0x8000, b, 0);
+        // Section a again, but not the bytes that follow the ones above.
+        map(base + 0x18000, 0x8000, a, 0x11000);
+        // Two views of c that do follow on: one run.
+        map(base + 0x20000, 0x10000, c, 0);
+        map(base + 0x30000, 0x10000, c, 0x10000);
+
+        let mut out = Vec::new();
+        // All of it: a, b, a, c joined.
+        assert!(runs(base, 0x40000, &mut out));
+        assert_eq!(
+            out,
+            vec![
+                (a, 0x1000, base, 0x10000),
+                (b, 0, base + 0x10000, 0x8000),
+                (a, 0x11000, base + 0x18000, 0x8000),
+                (c, 0, base + 0x20000, 0x20000),
+            ]
+        );
+        // A range that starts inside the first view and ends inside the second.
+        assert!(runs(base + 0x8000, 0x10000, &mut out));
+        assert_eq!(out, vec![(a, 0x9000, base + 0x8000, 0x8000), (b, 0, base + 0x10000, 0x8000)]);
+        // A range that starts inside the last view and ends past it.
+        assert!(!runs(base + 0x3f000, 0x2000, &mut out));
+        // Nothing there at all.
+        assert!(!runs(base + 0x50000, 0x1000, &mut out));
+        assert!(runs(base, 0, &mut out));
+        assert!(out.is_empty());
     }
 
     /// Not a check: how long the views of a frame reset take to look up, by

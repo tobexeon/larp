@@ -477,6 +477,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );
+        // `LARP_INPLACE=probe`: what the sections behind the heap are, and what the host answers.
+        if crate::inplace::mode() != crate::inplace::Mode::Off
+            && let Some(host) = crate::host::host()
+        {
+            crate::inplace::probe_heap(&host.device, start, end);
+        }
         return true;
     }
 }
@@ -1755,6 +1761,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    crate::inplace::line(frames);
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
@@ -1949,10 +1956,22 @@ fn take_for_send_inner(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let cards_own: &[(usize, usize)] = if own_spilled.is_empty() { &own_inline[..own_inline_len] } else { &own_spilled };
         let mut blocks = BLOCKS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         coalesce_dirty_into(&mut dirty, cards_own, max_gap, MAX_COALESCE_BLOCK, &mut blocks);
+        // The blocks that views of sections committed whole show are read where they lie
+        // (`LARP_INPLACE`): no upload memory and no processor copy, the card reading the section
+        // itself when the copy runs. Worked out here, outside the feed's lock (the views' lock and
+        // the host's calls); every other block is cut a staging piece as before.
+        let mut lying: Vec<Option<Vec<crate::inplace::Source>>> = Vec::new();
+        if crate::inplace::on() {
+            let mut sources = Vec::new();
+            lying.reserve(blocks.len());
+            for &(a, b) in blocks.iter() {
+                lying.push(crate::inplace::sources(a, b - a, &mut sources).then(|| std::mem::take(&mut sources)));
+            }
+        }
         // Cut staging pieces under `FEED` (releasing lock if an arena must be
         // allocated), mark each piece taken by `number`, then copy title bytes
         // into the exclusively-owned staging slices OUTSIDE `FEED`.
-        let mut cuts: Vec<(usize, usize, Piece)> = Vec::with_capacity(blocks.len());
+        let mut cuts: Vec<(usize, usize, usize, Piece)> = Vec::with_capacity(blocks.len());
         let mut made: Option<Made> = None;
         let mut idx = 0usize;
         while idx < blocks.len() {
@@ -1960,12 +1979,16 @@ fn take_for_send_inner(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             {
                 let mut feed = feed();
                 while idx < blocks.len() {
+                    if lying.get(idx).is_some_and(Option::is_some) {
+                        idx += 1;
+                        continue;
+                    }
                     let (a, b) = blocks[idx];
                     let len = (b - a) as u64;
                     match feed.staging.cut_from(len, &mut made) {
                         Ok(piece) => {
                             feed.staging.taken(piece.arena, number);
-                            cuts.push((a, b, piece));
+                            cuts.push((idx, a, b, piece));
                             idx += 1;
                         }
                         Err(want) => {
@@ -1987,24 +2010,46 @@ fn take_for_send_inner(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             }
         }
         drop(made);
+        queued.reserve(cuts.len() + lying.iter().flatten().count());
+        // In the blocks' order, as the copies were queued from the announcements on.
+        let mut cut = cuts.into_iter();
+        for (i, &(a, b)) in blocks.iter().enumerate() {
+            match lying.get(i).and_then(Option::as_ref) {
+                Some(sources) => {
+                    for s in sources.iter().filter(|s| s.at < b && s.at + s.len as usize > a) {
+                        let (lo, hi) = (a.max(s.at), b.min(s.at + s.len as usize));
+                        queued.push(Queued {
+                            buffer: s.buffer.clone(),
+                            offset: s.offset + (lo - s.at) as u64,
+                            arena: None,
+                            at: (lo - heap_start) as u64,
+                            len: (hi - lo) as u64,
+                            pieces: 0,
+                        });
+                        crate::inplace::counted_in_place((hi - lo) as u64);
+                    }
+                }
+                None => {
+                    let Some((_, a, b, piece)) = cut.next() else { continue };
+                    let len = b - a;
+                    take(a, piece.data, len);
+                    queued.push(Queued {
+                        buffer: piece.buffer,
+                        offset: piece.offset,
+                        arena: piece.arena,
+                        at: (a - heap_start) as u64,
+                        len: len as u64,
+                        pieces: 1,
+                    });
+                }
+            }
+        }
+        // (The blocks' storage back for the next call.)
         if blocks.capacity() > 4096 {
             blocks.clear();
             blocks.shrink_to(1024);
         }
         BLOCKS_SCRATCH.with(|s| *s.borrow_mut() = blocks);
-        queued.reserve(cuts.len());
-        for (a, b, piece) in cuts {
-            let len = b - a;
-            take(a, piece.data, len);
-            queued.push(Queued {
-                buffer: piece.buffer,
-                offset: piece.offset,
-                arena: piece.arena,
-                at: (a - heap_start) as u64,
-                len: len as u64,
-                pieces: 1,
-            });
-        }
     }
     if dirty.capacity() > 16_384 {
         dirty.clear();
