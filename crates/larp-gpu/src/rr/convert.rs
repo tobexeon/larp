@@ -26,12 +26,7 @@ pub(super) fn reactive_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         super::env_flag("LARP_RR_REACTIVE")
             .or_else(|| super::env_flag("DARNER_RR_REACTIVE"))
-            // Off by default: the luma reactive mask is not normalized by DLSS
-            // pre-exposure, so HDR glitter on water/car paint was flagged as
-            // reactive and restarted RR history every frame (shimmering blocks),
-            // and on short histories it discarded half the RR history each frame.
-            // Enable explicitly with LARP_RR_REACTIVE=1 once normalized.
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 

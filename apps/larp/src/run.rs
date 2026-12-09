@@ -524,10 +524,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     } else if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if rr_active {
-        (
-            "Ray Reconstruction",
-            &[build.denoiser_filters, build.denoiser_short_histories],
-        )
+        ("Ray Reconstruction", &[build.denoiser_filters])
     } else {
         ("", &[])
     };
