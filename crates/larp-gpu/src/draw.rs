@@ -4141,6 +4141,16 @@ impl State {
         // The pass ahead of the frame (`crate::heapahead`): a thread of ours
         // makes it for this frame, into a list of its own sent first.
         if crate::heapahead::serves(handle as usize) {
+            // The pass made ahead saw the slots the title wrote up to the present before this frame. The
+            // ones written since -- a per-frame bone palette or vertex buffer gets a new view every frame
+            // -- are looked at here, in the first list that reads the buffers: the pass is incremental,
+            // so this costs the slots named since, not the 83,000. Seen a frame late, they showed as a
+            // character's pose jumping back for a frame.
+            static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+            let frame = crate::frame::current();
+            if SEEN.swap(frame, Ordering::Relaxed) != frame {
+                Self::heap_pass(heap, host, list, frame);
+            }
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
