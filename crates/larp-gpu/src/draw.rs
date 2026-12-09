@@ -4353,14 +4353,10 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
         if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
             return Some(gpu);
         }
-        // Serialize admitted passes through refresh so a later frame cannot
-        // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
@@ -4379,6 +4375,11 @@ impl State {
         list: &HostList,
         frame: u64,
     ) {
+        // Serialize admitted passes through refresh so a later frame cannot
+        // overtake an earlier frame's copies, whether this pass came from a
+        // list or from our heapahead thread (which has its own frame gate).
+        static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
