@@ -56,6 +56,9 @@ struct State {
     covered: bool,
     /// The pass made and not sent: its host list.
     ready: Option<Detached>,
+    /// A list asked for the pass since the last present (`serves`): what it
+    /// found was read, so it must reach the card.
+    asked_by_list: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the host list in `ready` is
@@ -63,7 +66,7 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<State> =
-    Mutex::new(State { heap: 0, asked: false, running: false, covered: false, ready: None });
+    Mutex::new(State { heap: 0, asked: false, running: false, covered: false, ready: None, asked_by_list: false });
 /// A pass is asked for.
 static WORK: Condvar = Condvar::new();
 /// A pass was made.
@@ -73,7 +76,7 @@ static MADE: Condvar = Condvar::new();
 /// dropped unsent, times a submitting thread stood for a pass and their
 /// microseconds (and the longest), asks served by a pass of ours, asks that
 /// took the pass inside their list.
-static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const PASSES: usize = 0;
 const PASS_US: usize = 1;
 const SENT: usize = 2;
@@ -83,6 +86,7 @@ const STOOD_US: usize = 5;
 const STOOD_MOST: usize = 6;
 const SERVED: usize = 7;
 const INSIDE: usize = 8;
+const BEHIND: usize = 9;
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -202,6 +206,9 @@ pub(crate) fn serves(heap: usize) -> bool {
         return false;
     }
     let covered = st.covered;
+    if covered {
+        st.asked_by_list = true;
+    }
     drop(st);
     STATS[if covered { SERVED } else { INSIDE }].fetch_add(1, Relaxed);
     covered
@@ -213,9 +220,10 @@ pub(crate) fn kick() {
     if !on() {
         return;
     }
-    let unsent = {
+    let (unsent, asked) = {
         let mut st = state();
         let unsent = st.ready.take();
+        let asked = std::mem::take(&mut st.asked_by_list);
         if st.heap == 0 {
             st.covered = false;
         } else if st.running || st.asked {
@@ -225,11 +233,27 @@ pub(crate) fn kick() {
             st.asked = true;
             st.covered = true;
         }
-        unsent
+        (unsent, asked)
     };
     WORK.notify_one();
     if let Some(list) = unsent {
         STATS[DROPPED].fetch_add(1, Relaxed);
+        // A list asked for the pass, yet no submission of the frame took it
+        // (a path that does not ask [`before`]): send it now, behind what
+        // the frame sent and before the next frame reads, rather than lose
+        // what it found.
+        if asked && let Some(host) = crate::host::host() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the pass over the heap's buffer views was read by a list but no submission of the frame took it: sent \
+                     behind the frame (LARP_HEAP_AHEAD)"
+                );
+            });
+            STATS[BEHIND].fetch_add(1, Relaxed);
+            host.execute_late(vec![list], vec![0], crate::queues::GRAPHICS, [0; 2]);
+            return;
+        }
         crate::list::recycle(vec![list], &[]);
     }
 }
@@ -280,13 +304,14 @@ pub(crate) fn report(frames: f64) {
     let v: Vec<f64> = STATS.iter().map(|a| a.swap(0, Relaxed) as f64).collect();
     tracing::info!(
         "heap ahead (LARP_HEAP_AHEAD), a frame: {:.2} passes made into a list of their own, {:.2} ms each; {:.2} of their \
-         lists sent ahead of the first list that asked, {:.2} dropped unsent; submitting threads stood for a pass {:.2} times, \
-         {:.2} ms (longest {:.1}); lists that asked: {:.1} served by a pass made elsewhere, {:.1} made the pass themselves or \
-         found it made inside a list",
+         lists sent ahead of the first list that asked, {:.2} dropped unsent ({:.2} of those sent behind the frame); submitting \
+         threads stood for a pass {:.2} times, {:.2} ms (longest {:.1}); lists that asked: {:.1} served by a pass made \
+         elsewhere, {:.1} made the pass themselves or found it made inside a list",
         v[PASSES] / frames,
         if v[PASSES] > 0.0 { v[PASS_US] / 1000.0 / v[PASSES] } else { 0.0 },
         v[SENT] / frames,
         v[DROPPED] / frames,
+        v[BEHIND] / frames,
         v[STOOD] / frames,
         v[STOOD_US] / 1000.0 / frames,
         v[STOOD_MOST] / 1000.0,
