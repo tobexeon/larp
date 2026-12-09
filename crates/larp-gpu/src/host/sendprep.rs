@@ -404,6 +404,10 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
+    // Held across every group: each group's `Host::submit` takes its own, but between two of them no
+    // submission is active, and a `retire` there would see `finished >= started` and drop an object the
+    // later groups still read. Declared before `submitted`, so it is dropped after it.
+    let _outer = super::enter_submit_guard();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan(lists);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
@@ -412,10 +416,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let _clear = Clear;
-    // Held across every group: each group's `Host::submit` takes its own, but between two of them no
-    // submission is active, and a `retire` there would see `finished >= started` and drop an object the
-    // later groups still read. (Declared before `submitted`, so it is dropped after it.)
-    let _outer = super::enter_submit_guard();
     if m == REPORT {
         let (mut taken, mut order) = crate::list::detach(lists);
         let mut extra = 0;

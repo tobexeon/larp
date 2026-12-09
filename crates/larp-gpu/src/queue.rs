@@ -321,25 +321,24 @@ fn submit_cut(this: This, lists: &[This]) {
         // the card runs one group while the CPU prepares the next (`crate::host::sendprep`; off unless
         // `LARP_SEND_AS_PREPARED` says live or report). It puts the heap's ahead pass in each group
         // itself (`crate::heapahead`).
-        if crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind)) {
-            return;
+        if !crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind)) {
+            // Sent to the card and not waited for: their host sides are taken
+            // from the title's lists (which it may reset before they have run)
+            // and come back, with their tables' slots, when they are settled.
+            let (mut taken, mut order) = crate::list::detach(&lists[..first]);
+            // The pass over the heap's buffer views made ahead of the frame
+            // (`crate::heapahead`): its list goes before any list here that
+            // asked for the heap's strides. This path sends the lists the
+            // title gives at once (no wait among them): without this they
+            // never saw the pass, which was then dropped unsent at the next
+            // present, and what it had found never reached the card.
+            if let Some(ahead) = crate::heapahead::before(&taken) {
+                let at = taken.len();
+                taken.push(ahead);
+                order.insert(0, at);
+            }
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
         }
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (mut taken, mut order) = crate::list::detach(&lists[..first]);
-        // The pass over the heap's buffer views made ahead of the frame
-        // (`crate::heapahead`): its list goes before any list here that
-        // asked for the heap's strides. This path sends the lists the
-        // title gives at once (no wait among them): without this they
-        // never saw the pass, which was then dropped unsent at the next
-        // present, and what it had found never reached the card.
-        if let Some(ahead) = crate::heapahead::before(&taken) {
-            let at = taken.len();
-            taken.push(ahead);
-            order.insert(0, at);
-        }
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()

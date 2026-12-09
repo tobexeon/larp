@@ -11367,6 +11367,8 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        // (`crate::host::sendprep`: how long this group's preparation took, and where it waited.)
+        crate::host::sendprep::begin();
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
@@ -11396,6 +11398,7 @@ impl Host {
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
+            crate::host::sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -11527,6 +11530,7 @@ impl Host {
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                    crate::host::sendprep::blocked();
                     if let Some(ref mut prelude) = prelude_sends {
                         self.flush_prelude_sends(prelude);
                     }
@@ -11545,6 +11549,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
+                    crate::host::sendprep::blocked();
                     if let Some(ref mut prelude) = prelude_sends {
                         self.flush_prelude_sends(prelude);
                     }
@@ -11568,6 +11573,7 @@ impl Host {
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
+                crate::host::sendprep::blocked();
                 let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
                     p.borrow().values().filter_map(|v| match v {
                         &Planned::Wait(l, a, b) if l == i => Some((a, b)),
@@ -11593,6 +11599,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            crate::host::sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -11677,6 +11684,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
+            crate::host::sendprep::blocked();
             if let Some(ref mut prelude) = prelude_sends {
                 self.flush_prelude_sends(prelude);
             }
@@ -11894,6 +11902,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
+            crate::host::sendprep::sent(&sent, runs.len());
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
