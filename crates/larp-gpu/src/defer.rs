@@ -1493,12 +1493,16 @@ pub(crate) fn report(frames: f64) {
     // not ported, so what was written down and what was translated is said here.
     {
         let v: [f64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let mut whys = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+        whys.sort_by(|a, b| b.1.cmp(&a.1));
+        let whys: Vec<String> = whys.iter().take(6).map(|(w, n)| format!("{w} {:.1}", *n as f64 / frames)).collect();
         tracing::info!(
-            "deferred lists (LARP_DEFER=1), a frame: {:.1} lists written down, {:.1} translated by a thread of ours ({:.1} stood              for), {:.1} by the thread that closed or submitted them; {:.0} notes translated, {:.2} ms of translation ({:.2} ms at              worst); {:.1} threads stood for a list, {:.2} ms",
+            "deferred lists (LARP_DEFER=1), a frame: {:.1} lists written down, {:.1} translated by a thread of ours ({:.1} stood              for), {:.1} by the thread that closed or submitted them (at: {}); {:.0} notes translated, {:.2} ms of translation ({:.2} ms at              worst); {:.1} threads stood for a list, {:.2} ms",
             v[C_QUEUED],
             v[C_BY_WORKER],
             v[C_BY_WAITER],
             v[C_CAUGHT_UP],
+            if whys.is_empty() { "none".to_owned() } else { whys.join(", ") },
             v[C_NOTES],
             v[C_RUN_NS] / 1e6,
             COUNTS[C_MOST_RUN_NS].load(Ordering::Relaxed) as f64 / 1e6,
