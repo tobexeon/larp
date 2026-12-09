@@ -140,7 +140,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        // Only true HDR emitters should clear RR's history. The old threshold
+        // (luma > 4) also caught sun glitter on water/car paint, so those pixels
+        // restarted convergence every frame and shimmered. Raise the knee and
+        // lower the ceiling; LARP_RR_REACTIVE=0 still disables the mask entirely.
+        reactive_out[id.xy] = saturate((luma - 16.0) / 32.0) * 0.5;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
