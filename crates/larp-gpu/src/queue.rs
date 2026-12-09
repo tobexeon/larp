@@ -289,11 +289,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    // Held across the groups a split submission sends, so a `signal` or a `wait` of this queue cannot
-    // slip between two of them (`crate::host::sendprep`); lock order stays queue.held -> the submission
-    // guard -> `Host::submitted`, as `Host::submit` and `drain_held_with` take them.
-    let held = lock(&queue(this).held);
-    let first = if held.is_empty() {
+    let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -321,7 +317,15 @@ fn submit_cut(this: This, lists: &[This]) {
         // the card runs one group while the CPU prepares the next (`crate::host::sendprep`; off unless
         // `LARP_SEND_AS_PREPARED` says live or report). It puts the heap's ahead pass in each group
         // itself (`crate::heapahead`).
-        if !crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind)) {
+        // The queue's lock only across the split: a `signal` or a `wait` of this queue must not slip
+        // between two of its groups, and it is let go before anything waits for the card (the lock order
+        // here is queue.held -> the submission guard -> `Host::submitted`; `drain_held_with` takes
+        // RELEASING then queue.held, so holding it into a settle would be that pair the other way round).
+        let split = {
+            let _held = lock(&queue(this).held);
+            crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind))
+        };
+        if !split {
             // Sent to the card and not waited for: their host sides are taken
             // from the title's lists (which it may reset before they have run)
             // and come back, with their tables' slots, when they are settled.
@@ -339,7 +343,6 @@ fn submit_cut(this: This, lists: &[This]) {
             }
             host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
         }
-        drop(held);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
