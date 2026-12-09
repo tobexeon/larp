@@ -18,13 +18,6 @@ pub struct CodePatch {
     pub write: &'static [u8],
 }
 
-/// The leading entries of `KnownBuild::denoiser_histories` that belong to RT
-/// reflections. The remaining entry is GI. With Ray Reconstruction we patch
-/// the reflection histories so RR sees single-frame noise (its own history
-/// then converges), but leave the GI camera-cut patch alone: resetting GI
-/// every frame makes global lighting strobe.
-pub const REFLECTION_HISTORY_COUNT: usize = 3;
-
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownBuild {
@@ -120,18 +113,6 @@ mod tests {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
-        }
-    }
-
-    #[test]
-    fn reflection_histories_are_reflections_and_gi_stays_out() {
-        for build in KNOWN_BUILDS {
-            assert!(build.denoiser_histories.len() > REFLECTION_HISTORY_COUNT);
-            for p in &build.denoiser_histories[..REFLECTION_HISTORY_COUNT] {
-                assert!(p.name.starts_with("reflections:"), "{}", p.name);
-            }
-            // The one we deliberately keep: patching it makes GI strobe.
-            assert!(build.denoiser_histories[REFLECTION_HISTORY_COUNT].name.starts_with("GI:"));
         }
     }
 }

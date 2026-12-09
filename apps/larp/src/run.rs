@@ -519,17 +519,12 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
-    // Reflections' own temporal history competes with RR's: leaving it on keeps
-    // a per-pixel speckle that RR cannot converge away. Patch the reflection
-    // histories too, but keep the GI camera-cut entry — resetting GI every
-    // frame makes global lighting strobe (verified in-game with =0).
-    let reflection_histories = &build.denoiser_histories[..larp_game::REFLECTION_HISTORY_COUNT];
     let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
         ("", &[])
     } else if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters, reflection_histories])
+        ("Ray Reconstruction", &[build.denoiser_filters])
     } else {
         ("", &[])
     };
