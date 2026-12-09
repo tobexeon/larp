@@ -31,6 +31,11 @@ pub struct KnownBuild {
     pub denoiser_filters: &'static [CodePatch],
     /// Temporal history for RT reflections & GI (kept for RR unless `LARP_TITLE_DENOISERS=0`).
     pub denoiser_histories: &'static [CodePatch],
+    /// Reflection temporal history shortened to a 2-frame window under RR. Keeps a short
+    /// reprojection bridge (unlike the 1-frame + camera-cut `denoiser_histories`) so the
+    /// title's "history without spatial filter" residual cannot lock into a static pixel
+    /// and get mistaken for real micro-texture by RR. GI history is left untouched.
+    pub denoiser_short_histories: &'static [CodePatch],
 }
 
 /// Builds we support.
@@ -93,6 +98,24 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0x0f, 0x1f, 0x00],
         },
     ],
+    denoiser_short_histories: &[
+        // Disassembly of game_scarlett_master.exe (b99f876b): these are
+        // `mov ecx/esi, [rip+disp]` reading u32 frame counts (global values 8 and 2),
+        // guarded by `test al,al; jne`. Force a 2-frame window under RR: 6-byte,
+        // zero-extended `mov reg, imm32; nop`. Camera-cut patches are NOT applied.
+        CodePatch {
+            name: "reflections: history length 2",
+            rva: 0x358_e470,
+            expect: &[0x8b, 0x0d, 0xd6, 0xfa, 0x5b, 0x03],
+            write: &[0xb9, 0x02, 0x00, 0x00, 0x00, 0x90],
+        },
+        CodePatch {
+            name: "reflections: history length 2 (second)",
+            rva: 0x358_e486,
+            expect: &[0x8b, 0x35, 0xc4, 0xfa, 0x5b, 0x03],
+            write: &[0xbe, 0x02, 0x00, 0x00, 0x00, 0x90],
+        },
+    ],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -109,7 +132,12 @@ mod tests {
     #[test]
     fn denoiser_patches_match_lengths() {
         for build in KNOWN_BUILDS {
-            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+            for patch in build
+                .denoiser_filters
+                .iter()
+                .chain(build.denoiser_histories)
+                .chain(build.denoiser_short_histories)
+            {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
