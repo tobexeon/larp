@@ -420,6 +420,7 @@ pub(crate) fn replay(this: This, n: &crate::defer::Notes) {
             }),
             N::Close => {
                 if let Some(host) = host_list(this) {
+                    crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
                     host.close();
                 }
             }
@@ -560,6 +561,7 @@ fn replay_lean(this: This, n: &crate::defer::Notes) {
             N::Close => {
                 held = None;
                 if let Some(host) = host_list(this) {
+                    crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
                     host.close();
                 }
             }
