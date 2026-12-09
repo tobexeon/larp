@@ -117,13 +117,32 @@ static UNKNOWN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
 static NOOP_BARRIERS: AtomicU64 = AtomicU64::new(0);
 /// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
 static BY_DRAWS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Recording threads take their own copy of the two hot maps, so a barrier or a dispatch noted on one
+/// thread never waits for another's. With `crate::defer` the lists of a frame are recorded on several
+/// threads at once, and one lock per `ResourceBarrier` and per direct dispatch was the meeting point of
+/// all of them.
+pub(crate) const RECORDING_SHARDS: usize = 32;
+
+/// The shard this thread records into.
+fn shard() -> usize {
+    thread_local! {
+        static SHARD: usize = {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS
+        };
+    }
+    SHARD.with(|&shard| shard)
+}
+
 /// The `ResourceBarrier` calls of no site, by their first entry (its type,
 /// the states before and after of a transition, whether it names a
 /// buffer): the calls, and those that ended a pass.
 #[allow(clippy::type_complexity)]
-static TRANSITIONS: Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>> = Mutex::new(None);
+static TRANSITIONS: [Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>>; RECORDING_SHARDS] =
+    [const { Mutex::new(None) }; RECORDING_SHARDS];
 /// Direct compute dispatches by their group counts.
-static GROUPS: Mutex<Option<HashMap<(u32, u32, u32), u64>>> = Mutex::new(None);
+static GROUPS: [Mutex<Option<HashMap<(u32, u32, u32), u64>>>; RECORDING_SHARDS] =
+    [const { Mutex::new(None) }; RECORDING_SHARDS];
 
 /// A list's pass, as vkd3d-proton holds it.
 #[derive(Default, Clone, Copy)]
@@ -289,7 +308,7 @@ counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0().
 counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original().base__.DispatchMesh, { draw(this) });
 counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
     end(this, DISPATCH);
-    *GROUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
+    *GROUPS[shard()].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
 counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
 counted!(
@@ -355,7 +374,7 @@ counted!(
                     (first.Type.0, 0, 0, false)
                 }
             };
-            let mut by = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by = TRANSITIONS[shard()].lock().unwrap_or_else(|e| e.into_inner());
             let n = by.get_or_insert_default().entry(key).or_default();
             n.0 += 1;
             n.1 += u64::from(ended);
@@ -642,7 +661,16 @@ pub(crate) fn report(frames: f64) {
         }
     }
     tracing::debug!("  passes suspended a frame, by the call{suspended}");
-    let transitions = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut transitions: HashMap<(i32, i32, i32, bool), (u64, u64)> = HashMap::new();
+    for shard in TRANSITIONS.iter() {
+        if let Some(by) = shard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            for (key, (calls, ended)) in by {
+                let at = transitions.entry(key).or_default();
+                at.0 += calls;
+                at.1 += ended;
+            }
+        }
+    }
     let mut transitions: Vec<_> = transitions.into_iter().collect();
     transitions.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut text = String::new();
@@ -660,7 +688,14 @@ pub(crate) fn report(frames: f64) {
             "  the ResourceBarrier calls of ours a frame, by their first entry (of them ending a pass), most first{text}"
         );
     }
-    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut groups: HashMap<(u32, u32, u32), u64> = HashMap::new();
+    for shard in GROUPS.iter() {
+        if let Some(by) = shard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            for (key, n) in by {
+                *groups.entry(key).or_default() += n;
+            }
+        }
+    }
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let kinds = groups.len();

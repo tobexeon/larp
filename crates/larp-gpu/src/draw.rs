@@ -1737,18 +1737,32 @@ fn table_constants(
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        //
+        // A thread keeps the last 32 it named in its own storage, so the lock is taken only for an
+        // address it has not named: one lock per constant view copied was a place the recording
+        // threads met (with `crate::defer` several record a frame at once).
+        thread_local! {
+            static RECENT: [std::cell::Cell<u64>; 32] =
+                const { [const { std::cell::Cell::new(u64::MAX) }; 32] };
         }
-        drop(named);
+        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let key = address >> 16;
+        let recent = RECENT.with(|recent| recent[(key as usize) & 31].replace(key));
+        if recent != key && !NAMED_FULL.load(std::sync::atomic::Ordering::Relaxed) {
+            let (start, len) = shadow.span();
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() >= 32 {
+                NAMED_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if !named.contains(&key) {
+                named.push(key);
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
+        }
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
