@@ -1,0 +1,16 @@
+fix(input): hide the pointer in auto mode too, by whoever moved last
+
+`LARP_CONTROLS=auto` is what the launcher sends, and there `mnk_enabled()`
+stays true: every line of the pad-cursor hiding sat behind
+`!mnk_enabled()`, so none of it ran and a title's wait cursor stayed on
+screen. `SetCursor(IDC_WAIT)` is set with no `WM_SETCURSOR` following, so
+the window procedure never saw it either.
+
+Now the pointer goes to the newer input: a pad that is actually driving
+(buttons, a trigger past half, a stick past 0.6 -- a resting stick's drift
+stays under that) takes it at once; a mouse still for two seconds gives it
+up; the map and the F10 menu keep it while a mouse uses them. The window
+thread lowers its own display counter, which no cursor image survives,
+reads the truth back each time (a title showing it again is hidden again),
+and a 250 ms timer keeps that up while the window sees no other message.
+Non-client areas and a lost foreground give the class's cursor back.

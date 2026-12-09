@@ -1,0 +1,48 @@
+[
+  {
+    "url": "https://api.github.com/repos/larpcity/larp/issues/comments/7532307418",
+    "html_url": "https://github.com/larpcity/larp/pull/4113#issuecomment-7532307418",
+    "issue_url": "https://api.github.com/repos/larpcity/larp/issues/4113",
+    "id": 7532307418,
+    "node_id": "IC_kwDOWH0Nxs8AAAABwPXj2g",
+    "user": {
+      "login": "nikitronick-crypto",
+      "id": 316610621,
+      "node_id": "U_kgDOEt8YPQ",
+      "avatar_url": "https://avatars.githubusercontent.com/u/316610621?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nikitronick-crypto",
+      "html_url": "https://github.com/nikitronick-crypto",
+      "followers_url": "https://api.github.com/users/nikitronick-crypto/followers",
+      "following_url": "https://api.github.com/users/nikitronick-crypto/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nikitronick-crypto/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nikitronick-crypto/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nikitronick-crypto/subscriptions",
+      "organizations_url": "https://api.github.com/users/nikitronick-crypto/orgs",
+      "repos_url": "https://api.github.com/users/nikitronick-crypto/repos",
+      "events_url": "https://api.github.com/users/nikitronick-crypto/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nikitronick-crypto/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "created_at": "2026-12-08T21:48:21Z",
+    "updated_at": "2026-12-08T21:48:21Z",
+    "body": "Thanks @vanya890, fixed in the new head (one commit on top).\r\n\r\nOne correction first: `lands_fuller` looks up the heap the piece actually landed in (`piece->GetHeap()`), not any fuller heap. A fuller heap in another pool couldn't make it say yes for a piece in an equal or emptier heap of the requested pool. You're right that the pool was never checked, though, and that left a real gap. When the 4 KiB pool had no room, `larp_d3d12ma_texture` fell through to the other pool. A piece there, in a heap fuller than the one left, then counted as a move, so a texture could change pools.\r\n\r\nNow:\r\n- `lands_fuller` takes the pool the piece was asked of (`on_small ? 2 : target`). It says yes only when the heap left and the heap landed in are both of that pool, which is the same condition `larp_d3d12ma_where` uses to pick a move.\r\n- For a move, `larp_d3d12ma_texture` tries the 4 KiB pool only when the heap being left belongs to it. A texture that was placed in the other pool (because its own was full at the time) is moved within that pool instead of being skipped every pass.\r\n- The test (`a_move_lands_only_in_a_fuller_other_heap_of_its_pool`) adds the case you described, where the only fuller heap is in another pool, plus a 4 KiB-pool texture whose piece is asked of the other pool. With the previous check, those two cases fail.\r\n\r\n`cargo test --workspace`, `cargo check --workspace --features diagnostics` and `cargo build --release -p larp` pass on Windows.\r\n\r\nMade with the assistance of AI (Claude).",
+    "author_association": "NONE",
+    "reactions": {
+      "url": "https://api.github.com/repos/larpcity/larp/issues/comments/7532307418/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "performed_via_github_app": null,
+    "minimized": null
+  }
+]

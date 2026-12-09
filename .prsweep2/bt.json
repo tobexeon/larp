@@ -1,0 +1,145 @@
+{
+  "sha": "a0dd1ec3eb1bca678a8d9226ce34f074dedb7595",
+  "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/a0dd1ec3eb1bca678a8d9226ce34f074dedb7595",
+  "tree": [
+    {
+      "path": ".cargo",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9676812a7148f979a708ad9ff6776914dd431086",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/9676812a7148f979a708ad9ff6776914dd431086"
+    },
+    {
+      "path": ".gitignore",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b3e651a1d8c48c9b136d6bcd5d308365361380f7",
+      "size": 30,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/b3e651a1d8c48c9b136d6bcd5d308365361380f7"
+    },
+    {
+      "path": ".larp-root",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "491feab99dd975bfaaf7ff59c6adfd2e170a914a",
+      "size": 231,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/491feab99dd975bfaaf7ff59c6adfd2e170a914a"
+    },
+    {
+      "path": "Cargo.lock",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4284157421513689b9b3a742bfb241d3d8f215f0",
+      "size": 22108,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/4284157421513689b9b3a742bfb241d3d8f215f0"
+    },
+    {
+      "path": "Cargo.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "24851ac0b4d0a5ab2bb431f339ee6c389103465d",
+      "size": 2921,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/24851ac0b4d0a5ab2bb431f339ee6c389103465d"
+    },
+    {
+      "path": "LICENSE",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+      "size": 35149,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+    },
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7b64e48490ed105c862046a708edfb3436f27b3f",
+      "size": 24298,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/7b64e48490ed105c862046a708edfb3436f27b3f"
+    },
+    {
+      "path": "apps",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9613475d8d8e544674229cb38c3582e5efb11398",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/9613475d8d8e544674229cb38c3582e5efb11398"
+    },
+    {
+      "path": "configure.cmd",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "21aa8e184f9f49ccc8a3164fe4bc9c17a90eff9f",
+      "size": 100,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/21aa8e184f9f49ccc8a3164fe4bc9c17a90eff9f"
+    },
+    {
+      "path": "crates",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "51ff6e73c53cb8820836ce229c04462101fe8def",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/51ff6e73c53cb8820836ce229c04462101fe8def"
+    },
+    {
+      "path": "options.ini",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7bc61ad0fbfa95f78da95b428a85f8ddaafdf4ae",
+      "size": 1344,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/7bc61ad0fbfa95f78da95b428a85f8ddaafdf4ae"
+    },
+    {
+      "path": "rust-toolchain.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "080921b01e3424fe578ea90aaea25d16c70af919",
+      "size": 123,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/080921b01e3424fe578ea90aaea25d16c70af919"
+    },
+    {
+      "path": "rustfmt.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8d1691c59ec3a8442ab9b1df3090a2a505e1f72e",
+      "size": 48,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/8d1691c59ec3a8442ab9b1df3090a2a505e1f72e"
+    },
+    {
+      "path": "scripts",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "6add4d84fd139f7894b1f002600613cba54c9f7d",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/6add4d84fd139f7894b1f002600613cba54c9f7d"
+    },
+    {
+      "path": "series-s.cmd",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cf278507bc4b2f580ea73a8d10bc3ead66a84cea",
+      "size": 106,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/cf278507bc4b2f580ea73a8d10bc3ead66a84cea"
+    },
+    {
+      "path": "series-x.cmd",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b171c76f88c8ff10dcce59655a1219fd56a5cd98",
+      "size": 97,
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/blobs/b171c76f88c8ff10dcce59655a1219fd56a5cd98"
+    },
+    {
+      "path": "shaders",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "fd9c4aea45adfddb4d37225b4d9212dcae2b6530",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/fd9c4aea45adfddb4d37225b4d9212dcae2b6530"
+    },
+    {
+      "path": "third-party",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "1e81d0ec3ab24a4c26f5b8e760ed449fe869d599",
+      "url": "https://api.github.com/repos/dsvk/bandaid/git/trees/1e81d0ec3ab24a4c26f5b8e760ed449fe869d599"
+    }
+  ],
+  "truncated": false
+}
