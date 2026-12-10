@@ -1830,7 +1830,7 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. } | Target::Sharpening | Target::Exposure | Target::HdrPaperWhite
                 );
                 if named {
                     assert!(

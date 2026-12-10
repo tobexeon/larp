@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(OPENED * 2 + 1, 21);
         assert_eq!(WIDENED * 2 + 1, 21 + 5 - 1);
         // The shader's tiles are as wide as the squares need.
-        assert!(SOURCE.contains(&format!("#define BOX_MOST {BOX_MOST}\n")));
+        assert!(SOURCE.lines().any(|line| line.trim_end() == format!("#define BOX_MOST {BOX_MOST}")));
         // The blurs are means: the feather's over 7x7, the wire motion's over 5 and then 5.
         assert_eq!(FEATHER, 1.0 / 49.0);
         assert!((SHEET * 5.0 - 1.0).abs() < 1e-6);
