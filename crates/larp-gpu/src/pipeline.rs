@@ -971,9 +971,10 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `subobject_end` checked that the 24-byte shader
+            // subobject fits in `desc.stream`, with its `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
@@ -1150,8 +1151,8 @@ mod stream_tests {
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        Translated, blobs, classify_program_stores, classify_stores, host, subobject_data_size,
-        subobject_end,
+        PIPELINE_IIDS, StreamDesc, Translated, blobs, classify_program_stores, classify_stores,
+        create_stream, host, release, subobject_data_size, subobject_end,
     };
 
     #[test]
