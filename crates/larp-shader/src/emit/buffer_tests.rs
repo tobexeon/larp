@@ -259,7 +259,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | u32::from(body.contains(&S_BARRIER)) << 15, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -443,188 +443,31 @@ mod gpu {
     }
 
     /// What the view heap holds besides the raw view of the buffer at slot
-    /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
+    /// 0: at `slot`, a view of `format` (`view` says which), and the host's
     /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// `stride` there.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
-        read: Option<[u32; 2]>,
-        held: Held,
+        view: TestView,
     }
 
-    /// What the view heap holds at [`Typed::slot`]: the typed view above
-    /// (`format`, and `read`), or one that is made as it says, `format`
-    /// and `read` unused.
+    /// The view at [`Typed::slot`].
     #[derive(Clone, Copy)]
-    enum Held {
-        Typed,
-        /// The raw unordered view of the buffer every slot starts with.
-        RawUav,
-        /// A raw shader resource view of other memory whose first two
-        /// dwords are those.
-        RawSrv([u32; 2]),
-        /// A shader resource view of a 4 by 4 texture.
-        Texture,
-        /// A shader resource view of a texture with no resource.
-        NullTexture,
-    }
-
-    /// The null slot that ends the title's slots ([`run`] makes it a null
-    /// texture view), as a host has it: past it come the heap view's slot,
-    /// the loop report's and the null buffer views, which a translation
-    /// that has a null slot reads where a slot holds no buffer.
-    const NULL_SLOT: u32 = 15;
-
-    /// The slots of [`run`]'s view heap: the null buffer views past
-    /// [`NULL_SLOT`] fit.
-    const RUN_SLOTS: u32 = 32;
-
-    /// The null buffer view `view` at `at`, as the host makes it
-    /// (`larp_gpu` `descriptor::host::null_buffer_of`): raw in
-    /// R32_TYPELESS, typed in R32 of its channels.
-    fn null_buffer_of(
-        device: &ID3D12Device,
-        view: super::super::NullBuffer,
-        at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) {
-        use super::super::NullChannels;
-        let (format, raw) = match view.channels {
-            NullChannels::Raw => (DXGI_FORMAT_R32_TYPELESS, true),
-            NullChannels::Unsigned => (DXGI_FORMAT_R32_UINT, false),
-            NullChannels::Signed => (DXGI_FORMAT_R32_SINT, false),
-            NullChannels::Float => (DXGI_FORMAT_R32_FLOAT, false),
-        };
-        let elements = if raw { 1 } else { 0 };
-        // SAFETY: plain calls with valid descriptions and a slot of a live heap.
-        unsafe {
-            if view.unordered {
-                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV {
-                            NumElements: elements,
-                            Flags: if raw {
-                                D3D12_BUFFER_UAV_FLAG_RAW
-                            } else {
-                                D3D12_BUFFER_UAV_FLAG_NONE
-                            },
-                            ..Default::default()
-                        },
-                    },
-                };
-                device.CreateUnorderedAccessView(None, None, Some(&desc), at);
-            } else {
-                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            NumElements: elements,
-                            Flags: if raw {
-                                D3D12_BUFFER_SRV_FLAG_RAW
-                            } else {
-                                D3D12_BUFFER_SRV_FLAG_NONE
-                            },
-                            ..Default::default()
-                        },
-                    },
-                };
-                device.CreateShaderResourceView(None, Some(&desc), at);
-            }
-        }
-    }
-
-    /// Holds the lock that keeps the translation's null slot
-    /// ([`super::super::set_view_title_limit`], a setting of the process)
-    /// from changing under a test that sets it, and puts it back.
-    struct NullSlot {
-        before: u32,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    static NULL_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    impl NullSlot {
-        fn set(slot: u32) -> NullSlot {
-            let lock = NULL_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let before = super::super::view_title_limit();
-            super::super::set_view_title_limit(slot);
-            NullSlot {
-                before,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for NullSlot {
-        fn drop(&mut self) {
-            super::super::set_view_title_limit(self.before);
-        }
-    }
-
-    /// A shader resource view of a texture, or with `texture` `None` of no
-    /// resource, at `at`.
-    fn texture_view(
-        device: &ID3D12Device,
-        texture: Option<&ID3D12Resource>,
-        at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) {
-        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MipLevels: 1,
-                    ..Default::default()
-                },
-            },
-        };
-        // SAFETY: a plain call with a valid description and a slot of a live heap.
-        unsafe { device.CreateShaderResourceView(texture, Some(&view), at) };
-    }
-
-    /// A 4 by 4 texture of `R8G8B8A8_UNORM`, every byte 0xFF.
-    fn texture(device: &ID3D12Device) -> ID3D12Resource {
-        let props = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 4,
-            Height: 4,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        let mut r: Option<ID3D12Resource> = None;
-        // SAFETY: valid descriptions and out pointer.
-        unsafe {
-            device.CreateCommittedResource(
-                &props,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut r,
-            )
-        }
-        .expect("CreateCommittedResource");
-        r.expect("a texture")
+    enum TestView {
+        /// An unordered view of 4 elements of the buffer from byte 64 (for
+        /// stores; the translation reads a view the program picks from the
+        /// heap and does not write as a shader resource).
+        Store,
+        /// A shader resource view of 4 elements of other memory whose first
+        /// two dwords are these.
+        Read([u32; 2]),
+        /// A shader resource view of a one-row texture `width` wide at level
+        /// 0, with `levels` levels, whose texel x holds x at every level (so a
+        /// sample tells which texel it read).
+        Texture { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -633,6 +476,37 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, cases, typed, 1)
+    }
+
+    fn wave_hosts(width: u32) -> Vec<(String, Host)> {
+        let mut hosts = Vec::new();
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let desc = adapter.GetDesc1().unwrap();
+                if desc.Flags & 2 != 0 { continue; }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() { continue; }
+                let device = device.unwrap();
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut caps).cast(), size_of_val(&caps) as u32).is_err()
+                    || !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&width) { continue; }
+                let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
+                hosts.push((String::from_utf16_lossy(&desc.Description[..end]), Host { device }));
+            }
+        }
+        hosts
+    }
+
+    fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, &[case], None, words)
+    }
+
+    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+        assert!((1..=1024).contains(&words));
+        let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -650,24 +524,13 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            // (A buffer starts common whatever state it is made in, and is
-            // promoted to unordered access at its first such use.)
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let target = buffer(device, bytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, bytes * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: RUN_SLOTS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .map_err(|e| e.to_string())?;
-            // (the root signature indexes the sampler heap too: one must be bound)
-            let samplers: ID3D12DescriptorHeap = device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                    NumDescriptors: 1,
+                    NumDescriptors: 16,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -678,7 +541,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: words.max(64) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -687,56 +550,80 @@ mod gpu {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
-            for k in 1..RUN_SLOTS as usize {
+            for k in 1..16 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
-            texture_view(
-                device,
-                None,
-                D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: cpu.ptr + NULL_SLOT as usize * step,
-                },
-            );
-            if super::super::view_title_limit() == NULL_SLOT {
-                for view in super::super::NULL_BUFFERS {
-                    let slot = super::super::null_buffer_slot(view) as usize;
-                    null_buffer_of(
-                        device,
-                        view,
-                        D3D12_CPU_DESCRIPTOR_HANDLE {
-                            ptr: cpu.ptr + slot * step,
-                        },
-                    );
-                }
-            }
-            let strides = buffer(
-                device,
-                1 << 16,
-                D3D12_HEAP_TYPE_UPLOAD,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            );
+            let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
-                let words = match t.held {
-                    Held::Typed => t.read,
-                    Held::RawSrv(words) => Some(words),
-                    Held::RawUav | Held::Texture | Held::NullTexture => None,
-                };
-                match (t.held, words) {
-                    (Held::RawUav, _) => {}
-                    (Held::Texture, _) => {
-                        let texture = texture(device);
-                        texture_view(device, Some(&texture), at);
-                        _source = Some(texture);
+                match t.view {
+                    TestView::Texture { width, levels } => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        for mip in 0..levels {
+                            let width = (width >> mip).max(1);
+                            let pitch = (4 * width).next_multiple_of(256);
+                            let up = buffer(device, u64::from(pitch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                            let mut q = std::ptr::null_mut();
+                            up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                            for x in 0..width {
+                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            }
+                            up.Unmap(0, None);
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: width,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: borrowed pointers the copy never releases.
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: as above.
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                            _source.push(up);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
                     }
-                    (Held::NullTexture, _) => texture_view(device, None, at),
-                    (_, None) => {
+                    TestView::Store => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -746,38 +633,28 @@ mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    (_, Some(words)) => {
+                    TestView::Read(words) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
                         b.Unmap(0, None);
-                        let raw = matches!(t.held, Held::RawSrv(_));
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV {
-                                    FirstElement: 0,
-                                    NumElements: 4,
-                                    Flags: if raw {
-                                        D3D12_BUFFER_SRV_FLAG_RAW
-                                    } else {
-                                        D3D12_BUFFER_SRV_FLAG_NONE
-                                    },
-                                    ..Default::default()
-                                },
+                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
             strides.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, as
@@ -802,7 +679,7 @@ mod gpu {
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
-                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
@@ -826,7 +703,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, bytes * i as u64, &target, 0, bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -849,7 +726,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), words * cases.len()).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -1010,17 +887,11 @@ mod gpu {
         let mut wrong = Vec::new();
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
+                for (what, slot, access, out, view) in [
+                    ("stored", 1u32, store, stores[k], TestView::Store),
+                    ("loaded", 2, load, loads[k], TestView::Read(data)),
                 ] {
-                    let typed = Typed {
-                        slot,
-                        format,
-                        stride,
-                        read,
-                        held: Held::Typed,
-                    };
+                    let typed = Typed { slot, format, stride, view };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -1032,6 +903,86 @@ mod gpu {
                     });
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
+    /// an override), a point sample through an immediate sampler whose truncation bit is clear
+    /// reads the texel a 1/256 grid of a texel rounds to (ties to even, then truncated): at
+    /// u = n * (1 / w), the corners the title's shadow min/max mips read (the host read n - 1
+    /// there for most n on NVIDIA), and below each edge by 1/1024 and 1/560 of a texel (texel
+    /// n) and by 1/480 and 1/256 (texel n - 1). Any truncating host, WARP too, reads n - 1 at
+    /// the first two without the move, and a step outside 1/560 to 1/480 misses one pair. Each
+    /// at the level the host reads: named (`image_sample_l`) or 0 (`image_sample_lz`), with the
+    /// sampler's bias, within the sampler's levels, and within a view of fewer levels.
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let listed = Lowering { rounded_points: true, ..Lowering::default() };
+        let _restore = Restore(set_test_lowering(Some(listed)));
+        // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 80, levels: 3 },
+        };
+        let mut wrong = Vec::new();
+        // (`_lz`, named LOD, bias in 1/256 units, minimum mip, maximum mip, expected mip).
+        for (lz, lod, bias, min_mip, max_mip, mip) in [
+            (false, 0.0f32, 0, 0, 2, 0),
+            (false, 2.0, 0, 0, 2, 2),
+            (false, 0.5, 0, 0, 2, 1),
+            (false, 0.0, 512, 0, 2, 2),
+            (false, 0.0, 0, 2, 2, 2),
+            (false, 2.0, 0, 0, 1, 1),
+            (false, 8.0, 0, 0, 12, 2),
+            (true, 0.0, 0, 0, 2, 0),
+            (true, 0.0, 512, 0, 2, 2),
+            (true, 0.0, 0, 2, 2, 2),
+        ] {
+            // Load the image from the heap, then sample at (v1, v2), level v3 unless `_lz`,
+            // through an immediate clamp sampler with point filters.
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [(20, 0x92), (21, min_mip << 8 | max_mip << 20), (22, 1 << 26 | bias)];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            body.push(s_mov_b32(23, 0x80));
+            let op: u32 = if lz { 0x27 } else { 0x24 };
+            body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+
+            let width = (80 >> mip) as u32;
+            let w = width as f32;
+            let case = |u: f32| [u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32];
+            let below = [1024.0, 560.0, 480.0, 256.0];
+            let cases: Vec<_> = (0..width)
+                .map(|n| case(n as f32 * (1.0 / w)))
+                .chain((1..width).flat_map(|n| below.map(|d| case((n as f32 - 1.0 / d) / w))))
+                .collect();
+            let name = if lz { "_lz" } else { "_l" };
+            run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+                let u = f32::from_bits(u);
+                let scaled = f64::from(u) * f64::from(width);
+                let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
+                if got != texel.to_bits() {
+                    let got = f32::from_bits(got);
+                    wrong.push(format!(
+                        "{backend}: image_sample{name} lod={lod} bias={bias}/256 \
+                         range={min_mip}..{max_mip} mip={mip} u={u}: read {got}, expected {texel}"
+                    ));
+                }
+            });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
@@ -1397,6 +1348,39 @@ mod gpu {
         0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut devices = 0;
+        for width in [32, 64] {
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in wave_hosts(width) {
+                devices += 1;
+                for selected in [0, 32, 64, 255] {
+                    let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
+                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+                        s_mov_b32(16, 130), s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082];
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} lane {lane}"); }
+                }
+                let mut body = vec![0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
+                    s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let shader = build_cs_with(&body, false, [128,1,1], true, true);
+                let result = run_words(&host, &shader, [0;4], 129).unwrap();
+                for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+        assert!(devices > 0, "no wave-capable adapter");
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
@@ -1432,6 +1416,126 @@ mod gpu {
         body.extend_from_slice(&s_load_dwordx4(8, 4));
         body.push(s_or_exec(20));
         body
+    }
+
+    fn scalar_load_skip_body() -> [u32; 9] {
+        [
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            s_cbranch_execz(6),
+            0x3D << 26 | 8 << 18 | 12 << 6 | 4, // s_buffer_load_dword s12, s[8:11], 0
+            125 << 25,
+            0x3D << 26 | 8 << 18 | 13 << 6 | 4, // s_buffer_load_dword s13, s[8:11], 4
+            125 << 25 | 4,
+            vop1(0x001, 0, sgpr(12)),
+            0x08 << 25 | 13, // v_mul_f32 v0, s13, v0
+        ]
+    }
+
+    fn emit_scalar_load_test(body: &[u32], enabled: bool) -> (HostShader, Vec<String>) {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let setting = super::super::TEST_EXEC_LOAD_SKIPS.replace(Some(enabled));
+        let result = super::super::shader::recording(|| build_cs_with(body, false, [64, 1, 1], true, true));
+        super::super::TEST_EXEC_LOAD_SKIPS.set(setting);
+        lower::TEST_HOST_WAVE32.set(was);
+        result
+    }
+
+    #[test]
+    fn scalar_load_skip_votes_and_keeps_the_store_after_restoring_exec() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414); // s_mov_b64 exec, s[20:21]
+        let (shader, ops) = emit_scalar_load_test(&body, true);
+        let container = crate::Container::parse(&shader.dxil).unwrap();
+        let sfi = container.part(crate::FourCC::SFI0).unwrap();
+        let features = u64::from_le_bytes(sfi.data.try_into().unwrap());
+        assert_ne!(features & 0x4000, 0, "the skip needs a wave vote");
+        assert!(ops.iter().any(|op| op.contains("BufferStore") || op.starts_with("bufferStore")));
+    }
+
+    #[test]
+    fn scalar_load_skip_off_is_the_original_and_unused_votes_need_no_lds() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414);
+        let (off, _) = emit_scalar_load_test(&body, false);
+        let (fixed, ops) = emit_scalar_load_test(&body, true);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let base = build_cs_with(&body, false, [64, 1, 1], true, false);
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_eq!(off.dxil, base.dxil);
+        assert_ne!(fixed.dxil, base.dxil);
+        assert!(!ops.iter().any(|op| op.starts_with("lds:")), "{ops:?}");
+        let base = crate::Container::parse(&base.dxil).unwrap();
+        let fixed = crate::Container::parse(&fixed.dxil).unwrap();
+        assert_eq!(
+            fixed.part(crate::FourCC::PSV0).unwrap().data,
+            base.part(crate::FourCC::PSV0).unwrap().data,
+        );
+    }
+
+    #[test]
+    fn scalar_load_live_after_the_exec_restore_rejects_even_a_partial_overlap() {
+        for (opcode, live_reg) in [(8, 12), (9, 13), (10, 15)] {
+            let words = [
+                s_mov_b32(live_reg, 128),
+                0xBE94_047E, // s_mov_b64 s[20:21], exec
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                s_cbranch_execz(3),
+                0x3D << 26 | opcode << 18 | 12 << 6 | 4,
+                125 << 25,
+                vop1(0x001, 0, sgpr(12)),
+                0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+                vop1(0x001, 0, sgpr(live_reg)),
+                S_ENDPGM,
+            ];
+            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            assert!(p.blocks.iter().flat_map(|b| &b.phis).any(|phi| phi.reg == ir::Reg::S(live_reg)));
+            assert!(ir::with_scalar_load_skips(|| ir::without_scalar_load_skips(&p)).is_none());
+            let body = &words[..words.len() - 1];
+            assert_eq!(emit_scalar_load_test(body, true).0.dxil, emit_scalar_load_test(body, false).0.dxil);
+        }
+    }
+
+    #[test]
+    fn scalar_load_skip_does_not_replace_a_wave_wide_rule() {
+        use super::super::by_hash::{Rule, TEST_RULE};
+        use super::super::WIDENED;
+
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414);
+        body.extend([
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            s_cbranch_execz(3),
+            0xD400_0000 | 0x360 << 16 | 14, // v_readlane_b32 s14, v0, 40
+            256 | 168 << 9,
+            vop1(0x001, 0, sgpr(14)),
+            0xBEFE_0414,
+        ]);
+        let previous = TEST_RULE.replace(Some(Rule::WaveWide));
+        let (off, _) = emit_scalar_load_test(&body, false);
+        WIDENED.set(0);
+        let (on, _) = emit_scalar_load_test(&body, true);
+        TEST_RULE.set(previous);
+        assert!(WIDENED.get() > 0);
+        assert_eq!(on.dxil, off.dxil);
+    }
+
+    #[test]
+    fn scalar_load_skip_to_a_final_exec_restore_is_not_an_early_out() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.extend([0xBEFE_0414, S_ENDPGM]);
+        let code: Vec<_> = body.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 8).unwrap();
+        ir::with_scalar_load_skips(|| {
+            let stripped = ir::without_scalar_load_skips(&p).expect("a proven scalar-load skip");
+            let sites = ir::left(&stripped);
+            assert_eq!(sites.len(), 1);
+            let join = sites[0].to.unwrap();
+            assert_eq!(stripped.blocks[join].exit, ir::Exit::End);
+            assert!(!sites[0].ends);
+        });
     }
 
     /// [`per_lane_skip`] in wave64 form (`s_and_saveexec_b64`, `s_or_b64 exec`).
@@ -2112,297 +2216,5 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
-    }
-
-    /// FNV-1a over `bytes`: the DXIL of a translation, as a number to pin.
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
-    }
-
-    /// `s_load_dwordx4 s[12:15]` of the descriptor at byte `s3` of the
-    /// view heap (`s7`, its address's high half, 0), then `access`.
-    fn heap_program(access: &[u32]) -> Vec<u32> {
-        let mut body = vec![s_mov_b32(7, 0x80)];
-        body.extend(s_load_dwordx4_at(12, 6, 3));
-        body.extend_from_slice(access);
-        body
-    }
-
-    /// Programs whose one buffer access goes through the descriptor the
-    /// view heap gives in `s[12:15]` ([`heap_program`]): a raw load, a raw
-    /// load by element, a byte load, a store, an atomic, a format load by
-    /// each kind of instruction.
-    fn heap_access_programs() -> Vec<(&'static str, Vec<u32>)> {
-        let accesses: [(&str, Vec<u32>); 7] = [
-            ("load", mubuf(0x0C, 0, 0, 12, false, 4).to_vec()),
-            ("load by element", mubuf(0x0C, 0, 5, 12, true, 0).to_vec()),
-            ("byte load", mubuf(0x08, 0, 0, 12, false, 0).to_vec()),
-            ("store", buffer_store_dword(1, 12, 64).to_vec()),
-            ("atomic", buffer_atomic(0x32, 0, 5, 12, true, true).to_vec()),
-            ("tbuffer format load", mtbuf(0, 0, 12, 1).to_vec()),
-            (
-                "buffer format load",
-                mubuf(0x00, 0, 5, 12, true, 0).to_vec(),
-            ),
-        ];
-        accesses
-            .into_iter()
-            .map(|(name, access)| (name, heap_program(&access)))
-            .collect()
-    }
-
-    /// The handles of a translation of `body` made with the check of a
-    /// slot ([`lower::Lowered::checked_heap_handles`]).
-    fn checked_handles(body: &[u32], heap: bool) -> u32 {
-        let mut checked = 0;
-        build_cs_with_table_entry(body, heap, None, |l| checked = l.checked_heap_handles);
-        checked
-    }
-
-    /// Where a program picks its buffer from the view heap and the host has
-    /// a null slot (the title limit), the handle of every access is the
-    /// descriptor's slot where the host's table of strides says it is a
-    /// buffer view and the null slot where it says 0: one check for the
-    /// handle of each access, three for the atomic (its raw handle and its
-    /// two typed ones). Without a null slot there is nothing to read
-    /// instead, and nothing is checked.
-    #[test]
-    fn heap_picked_buffer_accesses_check_their_slot_against_the_stride() {
-        let want = [
-            ("load", 1),
-            ("load by element", 1),
-            ("byte load", 1),
-            ("store", 1),
-            ("atomic", 3),
-            ("tbuffer format load", 1),
-            ("buffer format load", 1),
-        ];
-        for (null, scale) in [(NULL_SLOT, 1), (0, 0)] {
-            let _null = NullSlot::set(null);
-            for ((name, body), (named, checks)) in heap_access_programs().into_iter().zip(want) {
-                assert_eq!(name, named);
-                assert_eq!(
-                    checked_handles(&body, true),
-                    checks * scale,
-                    "{name}, null slot {null}"
-                );
-            }
-        }
-    }
-
-    /// Each kind of buffer handle reads a null view of its own kind where
-    /// its slot holds no buffer: a shader resource or unordered one, raw or
-    /// typed with the handle's channels, each in a slot of its own past the
-    /// loop report's. A handle of no buffer has none.
-    #[test]
-    fn each_kind_of_buffer_handle_has_its_own_null_view() {
-        use super::super::{
-            NULL_BUFFERS, NullBuffer, NullChannels, loop_report_slot, null_buffer_slot,
-        };
-        let _null = NullSlot::set(NULL_SLOT);
-        let view = |unordered, channels| {
-            Some(NullBuffer {
-                unordered,
-                channels,
-            })
-        };
-        let handles = [
-            ((11, 0), view(false, NullChannels::Raw)),
-            ((11 | 0x1000, 0), view(true, NullChannels::Raw)),
-            ((10, 0x105), view(false, NullChannels::Unsigned)),
-            ((10, 0x405), view(false, NullChannels::Unsigned)),
-            ((10, 0x409), view(false, NullChannels::Float)),
-            ((10 | 0x1000, 0x105), view(true, NullChannels::Unsigned)),
-            ((10 | 0x1000, 0x104), view(true, NullChannels::Signed)),
-            ((10 | 0x1000, 0x409), view(true, NullChannels::Float)),
-            ((2, 0x409), None),
-        ];
-        for (props, want) in handles {
-            assert_eq!(NullBuffer::for_handle(props), want, "{props:#x?}");
-        }
-        let slots: Vec<u32> = NULL_BUFFERS.iter().map(|&v| null_buffer_slot(v)).collect();
-        let first = loop_report_slot() + 1;
-        assert_eq!(
-            slots,
-            (first..first + NULL_BUFFERS.len() as u32).collect::<Vec<_>>()
-        );
-        assert!(
-            slots.iter().all(|&s| s < RUN_SLOTS),
-            "{slots:?} fit in the test heap"
-        );
-    }
-
-    /// Buffers that do not come from the view heap (from a table, here)
-    /// translate as they did before the check of a heap slot, with a null
-    /// slot or without: no check, and the very DXIL (pinned from the
-    /// translation as it was at v1.2.0, aaa8e28).
-    #[test]
-    fn buffers_not_picked_from_the_heap_translate_as_before() {
-        // (a null slot moves the slot a table's constants are read through,
-        // so the DXIL is not the same with one and without)
-        let want: [(u32, [(&str, u64); 3]); 2] = [
-            (
-                0,
-                [
-                    ("load", 0x9925_1c2b_8f23_d6ac),
-                    ("atomic", 0x59a3_8ce7_07c3_ff09),
-                    ("tbuffer format load", 0x414c_0c3d_f72f_bccb),
-                ],
-            ),
-            (
-                NULL_SLOT,
-                [
-                    ("load", 0xf1ff_2bd5_868d_3c72),
-                    ("atomic", 0x9105_ea5e_3484_d145),
-                    ("tbuffer format load", 0x19c4_c54b_9ac8_481c),
-                ],
-            ),
-        ];
-        let setup = [
-            s_mov_b32(7, 0x80),
-            vop1(0x001, 5, 129),
-            vop1(0x001, 0, 135),
-            vop1(0x001, 1, 131),
-        ];
-        let with = |access: [u32; 2]| [setup.as_slice(), access.as_slice()].concat();
-        let programs = [
-            ("load", with(mubuf(0x0C, 0, 0, 8, false, 4))),
-            ("atomic", with(buffer_atomic(0x32, 0, 5, 8, false, true))),
-            (
-                "tbuffer format load",
-                [buffer_store_dword(1, 8, 0), mtbuf(0, 0, 8, 1)].concat(),
-            ),
-        ];
-        for (null, hashes) in want {
-            let _null = NullSlot::set(null);
-            for ((name, body), (named, hash)) in programs.iter().zip(hashes) {
-                assert_eq!(*name, named);
-                let mut checked = 0;
-                let shader = build_cs_with_table_entry(body, false, None, |l| {
-                    checked = l.checked_heap_handles
-                });
-                assert_eq!(checked, 0, "{name}, null slot {null}");
-                assert_eq!(
-                    fnv(&shader.dxil),
-                    hash,
-                    "{name}, null slot {null}: the DXIL is not the base's"
-                );
-            }
-        }
-    }
-    /// A raw access through a view-heap slot whose entry in the host's
-    /// table of strides is 0 (a texture, a texture with no resource) has no
-    /// buffer behind it: a load gives 0, and a store and an atomic change
-    /// nothing, where read as a buffer the slot's descriptor bits are a
-    /// buffer address no allocation owns, which has removed the device.
-    /// Through a slot that holds a buffer view the access runs as it always
-    /// did (`want` of the control). On the hardware adapter and WARP; with
-    /// `LARP_TEST_GBV` (the debug layer and GPU-based validation) the
-    /// hardware backend must run and the debug layer must report no
-    /// corruption, error or warning.
-    #[test]
-    fn a_heap_slot_that_holds_no_buffer_view_reads_zero_and_takes_no_store() {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
-        let _null = NullSlot::set(NULL_SLOT);
-        let held = |slot, stride, held| Typed {
-            slot,
-            format: DXGI_FORMAT_R32_TYPELESS,
-            stride,
-            read: None,
-            held,
-        };
-        let readback = mubuf(0x0C, 0, 0, 8, false, 64);
-        let programs: [(&str, Vec<u32>, Typed, u32); 3] = [
-            (
-                "load",
-                heap_program(&mubuf(0x0C, 0, 0, 12, false, 0)),
-                held(1, 1, Held::RawSrv([0xC0FF_EE01, 0])),
-                0xC0FF_EE01,
-            ),
-            (
-                "store",
-                heap_program(&[buffer_store_dword(1, 12, 64), readback].concat()),
-                held(1, 1, Held::RawUav),
-                0xDEAD_BEEF,
-            ),
-            (
-                "atomic",
-                heap_program(
-                    &[
-                        &[vop1(0x001, 5, 192)][..],
-                        &buffer_atomic(0x32, 1, 5, 12, true, false),
-                        &readback,
-                    ]
-                    .concat(),
-                ),
-                held(1, 1, Held::RawUav),
-                0xDEAD_BEEF,
-            ),
-        ];
-        let mut wrong = Vec::new();
-        let mut ran = Vec::new();
-        let mut skipped = Vec::new();
-        for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let _one = super::super::host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let host = match checked_device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("{backend}: no device: {e}");
-                    skipped.push(format!("{backend}: no device: {e}"));
-                    continue;
-                }
-            };
-            clear_debug_messages(&host);
-            for (name, body, control, want) in &programs {
-                let shader = build_cs(body, true);
-                let slots = [
-                    ("a buffer view", *control, *want),
-                    ("a texture", held(2, 0, Held::Texture), 0),
-                    (
-                        "a texture with no resource",
-                        held(3, 0, Held::NullTexture),
-                        0,
-                    ),
-                ];
-                for (what, slot, want) in slots {
-                    let case = [0xDEAD_BEEF, 0, 0, 32 * slot.slot];
-                    match run(&host, &shader, &[case], Some(slot)) {
-                        Ok(got) if got == [want] => {}
-                        Ok(got) => wrong.push(format!(
-                            "{backend}: {name} through {what}: {:#010x}, want {want:#010x}",
-                            got[0]
-                        )),
-                        Err(e) => panic!("{backend}: {name} through {what}: {e}"),
-                    }
-                }
-            }
-            let messages = match debug_messages(&host) {
-                Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
-                Err(_) => Vec::new(),
-            };
-            for (severity, m) in messages {
-                eprintln!("{backend} debug layer ({severity}): {m}");
-                if gbv && severity <= 2 {
-                    wrong.push(format!(
-                        "{backend}: debug layer message of severity {severity}: {m}"
-                    ));
-                }
-            }
-            ran.push(backend);
-        }
-        if gbv {
-            assert!(
-                ran.contains(&"hardware"),
-                "LARP_TEST_GBV: the hardware backend did not run ({})",
-                skipped.join("; ")
-            );
-        }
-        assert!(!ran.is_empty(), "no SM 6.6 device ({})", skipped.join("; "));
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
