@@ -43,6 +43,9 @@ pub enum Target {
     RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// SDR paper white on an HDR10 output, in nits (`larp_gpu::hdr`): live,
+    /// the plane compositor reads it every present.
+    HdrPaperWhite,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -80,6 +83,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrPaperWhite => Some("203 nits"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -105,6 +109,7 @@ impl Target {
             | Target::HudScale
             | Target::RayReconstruction
             | Target::Exposure
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -449,6 +454,28 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_EXPOSURE"),
     },
     Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "Brightness the SDR interface sits at on an HDR10 output. 203 nits is BT.2408's reference; lower it if menus look too bright, raise it if they look dim. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("240", 240.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+            c("700", 700.0),
+            c("1000", 1000.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -704,6 +731,21 @@ mod when_tests {
         // say "at once" for it.
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
+    }
+}
+
+mod hdr_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn paper_white_offers_the_bt_2408_reference() {
+        let s = SETTINGS
+            .iter()
+            .find(|s| s.key == "hdr_paper_white")
+            .expect("hdr_paper_white is an option");
+        assert_eq!(s.target.layer_default(), Some("203 nits"));
+        assert!(s.choices.iter().any(|c| c.text == "203" && c.value == 203.0));
+        assert_eq!(s.env, Some("LARP_HDR_PAPER_WHITE"));
     }
 }
 

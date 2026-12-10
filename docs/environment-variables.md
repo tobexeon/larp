@@ -68,7 +68,7 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F10` menu). The `F10` menu's choices step by `0.25` between `-1.0` and `+1.0` and by `0.5` beyond; the variable takes any value in range, e.g. `0.1`. |
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
-| `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
+| `LARP_HDR_PAPER_WHITE` | `80..1000` | `203` | SDR HUD / UI brightness in nits when `LARP_HDR=1` (BT.2408's 203-nit reference; also the live **HDR paper white (nits)** row in `F10`). |
 | `LARP_RR` | `0`, `1` | `0` | Enables DLSS Ray Reconstruction (`NGX_FEATURE_SUPER_SAMPLING_DENOISING`) in place of DLSS SR (requires HDR & `nvngx_dlssd.dll`), replacing title spatial reflection/shadow denoisers while keeping temporal history. |
 | `LARP_RR_PRESET` | `default`, `d`, `e`, `f` | `f` | DLSS Ray Reconstruction render preset (`Preset F` second-gen transformer by default). |
 | `LARP_RR_HIT` | `0`, `1` | `1` | Enables `SpecularHitDistance` input for Ray Reconstruction (`0` disables it). |
