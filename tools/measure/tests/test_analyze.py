@@ -303,9 +303,36 @@ class AnalyzeTests(unittest.TestCase):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: aborts from=title+0x1234\n",
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+            (
+                "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: passed an invalid parameter "
+                "from=title+0x1234\n"
+            ),
+            # An abort inside a host DLL is logged only by the SIGABRT handler, as plain stderr text.
+            "host abort (the process exits with code 3) on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n",
+            (
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports the fault) "
+                "on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n"
+            ),
         ):
             with self.subTest(line=line):
                 log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
+    def test_larp_ending_the_process_itself_is_crash(self):
+        # The process ends with no title exit line: a host GPU failure's TerminateProcess, and the `abort` of a
+        # trapped unimplemented import or a lost hook return address. Their stderr lines are all the log keeps.
+        for line in (
+            "larp: host GPU failure: no thread to land submissions sent ahead: Access is denied. (os error 5)\n",
+            "larp: unimplemented import xapi.dll!XFoo called\n",
+            (
+                "larp: the map mouse hook returned on thread title-7 with no call of it pending "
+                "(its return address is lost); ending\n"
+            ),
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("2026-12-06T12:05:00Z INFO title exited with 0\n", line)
                 code, report, _, _ = self.run_case(log_text=log)
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
