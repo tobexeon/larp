@@ -383,6 +383,7 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::RayReconstruction => format!("{}, or 0 or 1", names()),
+        Target::HdrPaperWhite => "a number from 80 to 1000 nits".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
