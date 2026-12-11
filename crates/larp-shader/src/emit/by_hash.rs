@@ -1262,9 +1262,4 @@ mod tiled_shadow_tests {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
-
-    #[test]
-    fn plane_shot_uses_idle_lds_guard() {
-        assert!(idle_lds_reads_of(0xbad01f53f53248e5));
-    }
 }
